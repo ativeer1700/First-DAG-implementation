@@ -1,0 +1,17 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments & environment secrets
+.venv/
+.env
+
+# Airflow & ML pipeline runtime artifacts
+logs/
+data/
+outputs/
+.ipynb_checkpoints/

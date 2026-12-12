@@ -1,0 +1,32 @@
+tables:
+  raw_table: "raw_employee_terminations"
+  predictions_table: "ml_predictions"
+  monitoring_table: "drift_monitoring_logs"
+
+paths:
+  features_file: "/opt/airflow/data/features/latest_features.parquet"
+  staged_predictions_file: "/opt/airflow/data/features/staged_predictions.parquet"
+  model_file: "/opt/airflow/data/models/approved_model.joblib"
+  reference_features_file: "/opt/airflow/data/models/reference_features.parquet"
+  model_metadata_file: "/opt/airflow/data/models/model_metadata.json"
+
+model:
+  id_column: "EmployeeID"
+  target_column: "STATUS"
+  positive_label: "TERMINATED"
+  numeric_features:
+    - "age"
+    - "length_of_service"
+    - "hire_age"
+  categorical_features:
+    - "city_name"
+    - "department_name"
+    - "job_title"
+    - "store_name"
+    - "gender_short"
+    - "BUSINESS_UNIT"
+  min_f1_gate: 0.70
+
+drift:
+  ks_stat_threshold: 0.15
+  p_value_threshold: 0.05

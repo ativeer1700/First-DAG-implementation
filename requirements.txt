@@ -1,0 +1,13 @@
+apache-airflow-providers-papermill
+apache-airflow-providers-postgres
+papermill
+ipykernel
+jupyter
+pandas
+pyarrow
+scikit-learn
+scipy
+joblib
+sqlalchemy
+psycopg2-binary
+pyyaml
