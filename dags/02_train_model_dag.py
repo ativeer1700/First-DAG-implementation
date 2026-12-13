@@ -24,13 +24,15 @@ with DAG(
     description="Train RandomForest pipeline, enforce F1 quality gate, and redeploy on drift retrains.",
     doc_md=(
         "### Stage 2 — Model Training & Quality Gate DAG\n"
+        "Triggered automatically by `01_features_dag` (or by `03_inference_release_dag` on drift). "
         "Executes `notebooks/02_train_model.ipynb` via `PapermillOperator`. If the quality gate passes "
         "and `dag_run.conf.get('trigger_inference_after')` is `True`, triggers `03_inference_release_dag` "
         "with `conf={'skip_drift_retrigger': True}` to re-score and redeploy without re-triggering training."
     ),
-    schedule="@weekly",
+    schedule=None,
     start_date=datetime(2026, 1, 1),
     catchup=False,
+    is_paused_upon_creation=False,
     max_active_runs=1,
     default_args=default_args,
     tags=["mlops", "training", "stage-2"],

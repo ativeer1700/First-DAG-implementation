@@ -24,15 +24,17 @@ with DAG(
     description="Run batch inference, release predictions to ml-postgres, and monitor feature drift.",
     doc_md=(
         "### Stages 3 & 4 — Inference, Release & Self-Healing Drift Monitoring DAG\n"
+        "Triggered automatically by `02_train_model_dag` (or manually to score and monitor drift).\n"
         "1. `run_inference`: Executes `notebooks/03_inference.ipynb` with sanity checks.\n"
         "2. `release_and_monitor`: Executes `notebooks/04_release_and_monitor.ipynb` to publish "
         "`ml_predictions` and run 2-sample KS tests against `reference_features.parquet`.\n"
         "3. `evaluate_drift_branch`: Triggers `02_train_model_dag` (`trigger_inference_after=True`) "
         "when drift is detected unless `skip_drift_retrigger=True` is set."
     ),
-    schedule="@daily",
+    schedule=None,
     start_date=datetime(2026, 1, 1),
     catchup=False,
+    is_paused_upon_creation=False,
     max_active_runs=1,
     default_args=default_args,
     tags=["mlops", "inference", "drift-monitoring", "stage-3", "stage-4"],
