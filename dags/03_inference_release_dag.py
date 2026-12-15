@@ -1,52 +1,71 @@
-"""Stages 3 & 4 Airflow DAG: Batch inference, Postgres release, and KS drift retraining loop."""
+"""Stages 3 & 4 Airflow DAG: Batch inference, idempotent DB release, and multi-modal drift loop (TaskFlow @dag)."""
 
 from __future__ import annotations
 
 import json
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from airflow.providers.papermill.operators.papermill import PapermillOperator
 from airflow.providers.standard.operators.empty import EmptyOperator
 from airflow.providers.standard.operators.trigger_dagrun import TriggerDagRunOperator
-from airflow.sdk import DAG, get_current_context, task
+from airflow.sdk import Param, dag, get_current_context, task
+
+SRC_DIR = Path("/opt/airflow/src")
+if not SRC_DIR.exists():
+    SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from ml_pipeline.config import resolve_path, sanitize_run_id  # noqa: E402
 
 SAFE_RUN_ID = "{{ run_id | replace(':', '_') | replace('+', '_') | replace('.', '_') }}"
+CONFIG_PATH_EXPR = "{{ (dag_run.conf.get('config_path') if dag_run and dag_run.conf else None) or params.config_path }}"
+DB_PROFILE_EXPR = "{{ (dag_run.conf.get('db_profile') if dag_run and dag_run.conf else None) or params.db_profile or '' }}"
+FEATURES_RUN_TS_EXPR = "{{ (dag_run.conf.get('artifact_run_ts') if dag_run and dag_run.conf else None) or '' }}"
 
-default_args = {
+DEFAULT_ARGS = {
     "owner": "mlops",
     "retries": 1,
     "retry_delay": timedelta(minutes=2),
 }
 
-with DAG(
+
+@dag(
     dag_id="03_inference_release_dag",
-    description="Run batch inference, release predictions to ml-postgres, and monitor feature drift.",
+    description="Standalone Stages 3 & 4: batch inference, idempotent DB release, and drift-triggered retraining.",
     doc_md=(
         "### Stages 3 & 4 — Inference, Release & Self-Healing Drift Monitoring DAG\n"
-        "Triggered automatically by `02_train_model_dag` (or manually to score and monitor drift).\n"
-        "1. `run_inference`: Executes `notebooks/03_inference.ipynb` with sanity checks.\n"
-        "2. `release_and_monitor`: Executes `notebooks/04_release_and_monitor.ipynb` to publish "
-        "`ml_predictions` and run 2-sample KS tests against `reference_features.parquet`.\n"
+        "1. `run_inference`: Executes `notebooks/03_inference.ipynb` with sanity assertions.\n"
+        "2. `release_and_monitor`: Executes `notebooks/04_release_and_monitor.ipynb` to publish predictions "
+        "idempotently and run KS/PSI/JS/Chi2/Prediction drift checks.\n"
         "3. `evaluate_drift_branch`: Triggers `02_train_model_dag` (`trigger_inference_after=True`) "
-        "when drift is detected unless `skip_drift_retrigger=True` is set."
+        "when drift is detected unless `skip_drift_retrigger=True`."
     ),
     schedule=None,
     start_date=datetime(2026, 1, 1),
     catchup=False,
     is_paused_upon_creation=False,
     max_active_runs=1,
-    default_args=default_args,
+    default_args=DEFAULT_ARGS,
+    params={
+        "config_path": Param("/opt/airflow/config/config.yaml", type="string"),
+        "db_profile": Param("", type="string"),
+    },
     tags=["mlops", "inference", "drift-monitoring", "stage-3", "stage-4"],
-) as dag:
+)
+def inference_release_dag() -> None:
     run_inference = PapermillOperator(
         task_id="run_inference",
         input_nb="/opt/airflow/notebooks/03_inference.ipynb",
         output_nb=f"/opt/airflow/outputs/03_inference_{SAFE_RUN_ID}.ipynb",
         kernel_name="python3",
         parameters={
-            "config_path": "/opt/airflow/config/config.yaml",
+            "config_path": CONFIG_PATH_EXPR,
             "run_ts": SAFE_RUN_ID,
+            "db_profile": DB_PROFILE_EXPR,
+            "features_run_ts": FEATURES_RUN_TS_EXPR,
         },
     )
 
@@ -56,8 +75,10 @@ with DAG(
         output_nb=f"/opt/airflow/outputs/04_release_and_monitor_{SAFE_RUN_ID}.ipynb",
         kernel_name="python3",
         parameters={
-            "config_path": "/opt/airflow/config/config.yaml",
+            "config_path": CONFIG_PATH_EXPR,
             "run_ts": SAFE_RUN_ID,
+            "db_profile": DB_PROFILE_EXPR,
+            "features_run_ts": FEATURES_RUN_TS_EXPR,
             "drift_report_path": f"/opt/airflow/outputs/drift_status_{SAFE_RUN_ID}.json",
         },
     )
@@ -65,8 +86,8 @@ with DAG(
     @task.branch(task_id="evaluate_drift_branch")
     def evaluate_drift_branch() -> str:
         ctx = get_current_context()
-        safe_run_id = ctx["run_id"].replace(":", "_").replace("+", "_").replace(".", "_")
-        drift_path = Path(f"/opt/airflow/outputs/drift_status_{safe_run_id}.json")
+        safe_run_id = sanitize_run_id(ctx["run_id"])
+        drift_path = resolve_path(f"/opt/airflow/outputs/drift_status_{safe_run_id}.json")
         drift_report = json.loads(drift_path.read_text(encoding="utf-8"))
 
         drift_detected = bool(drift_report.get("drift_detected", False))
@@ -78,21 +99,27 @@ with DAG(
             return "trigger_retraining_pipeline"
         return "drift_within_threshold"
 
-    # skip_drift_retrigger on the redeploy run prevents infinite retraining loops.
     trigger_retraining_pipeline = TriggerDagRunOperator(
         task_id="trigger_retraining_pipeline",
         trigger_dag_id="02_train_model_dag",
-        conf={"trigger_inference_after": True},
+        conf={
+            "trigger_inference_after": True,
+            "artifact_run_ts": FEATURES_RUN_TS_EXPR,
+            "config_path": CONFIG_PATH_EXPR,
+            "db_profile": DB_PROFILE_EXPR,
+        },
         wait_for_completion=False,
         fail_when_dag_is_paused=True,
     )
 
     drift_within_threshold = EmptyOperator(task_id="drift_within_threshold")
 
-    branch_task = evaluate_drift_branch()
     (
         run_inference
         >> release_and_monitor
-        >> branch_task
+        >> evaluate_drift_branch()
         >> [trigger_retraining_pipeline, drift_within_threshold]
     )
+
+
+inference_release_dag()

@@ -1,32 +1,145 @@
-tables:
-  raw_table: "raw_employee_terminations"
-  predictions_table: "ml_predictions"
-  monitoring_table: "drift_monitoring_logs"
+# Multi-database & MLOps pipeline configuration.
+# Switch `database.active` to any key under `database.profiles` and click Trigger
+# on `00_full_pipeline_dag` in the Airflow UI — no code edits or container restarts needed.
+
+database:
+  # Options: "mfg_postgres" | "ibm_hr_postgres" (or add a custom profile below)
+  active: "mfg_postgres"
+
+  profiles:
+    mfg_postgres:
+      description: "Manufacturing 10-year employee termination snapshots (PostgreSQL mldb)"
+      dialect: "postgresql+psycopg2"
+      host: "ml-postgres"
+      port: 5432
+      database: "mldb"
+      schema: "public"
+      user_env: "ML_PG_USER"
+      password_env: "ML_PG_PASSWORD"
+      # Optional: set to an Airflow Connection ID (Admin -> Connections) to override host/creds above
+      airflow_conn_id: ""
+      tables:
+        raw_table: "raw_employee_terminations"
+        predictions_table: "ml_predictions"
+        monitoring_table: "drift_monitoring_logs"
+      preprocessing:
+        id_column: "EmployeeID"
+        target_column: "STATUS"
+        positive_label: "TERMINATED"
+        negative_label: "ACTIVE"
+        snapshot_date_column: "recorddate_key"
+        drop_columns:
+          - "termreason_desc"
+          - "termtype_desc"
+          - "terminationdate_key"
+          - "recorddate_key"
+          - "birthdate_key"
+          - "orighiredate_key"
+          - "STATUS_YEAR"
+          - "gender_full"
+        derived_features:
+          - name: "hire_age"
+            op: "subtract"
+            left: "age"
+            right: "length_of_service"
+        numeric_features:
+          - "age"
+          - "length_of_service"
+          - "hire_age"
+        categorical_features:
+          - "city_name"
+          - "department_name"
+          - "job_title"
+          - "store_name"
+          - "gender_short"
+          - "BUSINESS_UNIT"
+        min_rows: 50
+        max_null_ratio: 0.40
+      model:
+        n_estimators: 200
+        max_depth: 12
+        min_samples_leaf: 1
+        gate_metric: "f1_score"
+        min_gate_score: 0.70
+        champion_regression_tolerance: 0.02
+      drift:
+        ks_stat_threshold: 0.15
+        p_value_threshold: 0.05
+        psi_threshold: 0.25
+        js_distance_threshold: 0.15
+        unseen_category_threshold: 0.05
+        prediction_ks_threshold: 0.15
+        min_drifted_features_to_retrain: 1
+
+    ibm_hr_postgres:
+      description: "IBM HR Analytics Employee Attrition dataset (PostgreSQL ibm_mldb)"
+      dialect: "postgresql+psycopg2"
+      host: "ml-postgres"
+      port: 5432
+      database: "ibm_mldb"
+      schema: "public"
+      user_env: "ML_PG_USER"
+      password_env: "ML_PG_PASSWORD"
+      airflow_conn_id: ""
+      tables:
+        raw_table: "raw_ibm_hr_attrition"
+        predictions_table: "ml_predictions"
+        monitoring_table: "drift_monitoring_logs"
+      preprocessing:
+        id_column: "EmployeeNumber"
+        target_column: "Attrition"
+        positive_label: "Yes"
+        negative_label: "No"
+        snapshot_date_column: null
+        drop_columns:
+          - "EmployeeCount"
+          - "Over18"
+          - "StandardHours"
+        derived_features: []
+        numeric_features:
+          - "Age"
+          - "MonthlyIncome"
+          - "DistanceFromHome"
+          - "TotalWorkingYears"
+          - "YearsAtCompany"
+          - "YearsInCurrentRole"
+          - "YearsSinceLastPromotion"
+          - "YearsWithCurrManager"
+          - "EnvironmentSatisfaction"
+          - "JobSatisfaction"
+          - "WorkLifeBalance"
+          - "NumCompaniesWorked"
+          - "PercentSalaryHike"
+        categorical_features:
+          - "BusinessTravel"
+          - "Department"
+          - "EducationField"
+          - "Gender"
+          - "JobRole"
+          - "MaritalStatus"
+          - "OverTime"
+        min_rows: 50
+        max_null_ratio: 0.40
+      model:
+        n_estimators: 200
+        max_depth: 8
+        min_samples_leaf: 4
+        gate_metric: "roc_auc"
+        min_gate_score: 0.70
+        champion_regression_tolerance: 0.02
+      drift:
+        ks_stat_threshold: 0.15
+        p_value_threshold: 0.05
+        psi_threshold: 0.25
+        js_distance_threshold: 0.15
+        unseen_category_threshold: 0.05
+        prediction_ks_threshold: 0.15
+        min_drifted_features_to_retrain: 1
 
 paths:
-  features_file: "/opt/airflow/data/features/latest_features.parquet"
-  staged_predictions_file: "/opt/airflow/data/features/staged_predictions.parquet"
-  model_file: "/opt/airflow/data/models/approved_model.joblib"
-  reference_features_file: "/opt/airflow/data/models/reference_features.parquet"
-  model_metadata_file: "/opt/airflow/data/models/model_metadata.json"
+  runs_dir: "/opt/airflow/data/runs"
+  models_dir: "/opt/airflow/data/models"
+  outputs_dir: "/opt/airflow/outputs"
 
-model:
-  id_column: "EmployeeID"
-  target_column: "STATUS"
-  positive_label: "TERMINATED"
-  numeric_features:
-    - "age"
-    - "length_of_service"
-    - "hire_age"
-  categorical_features:
-    - "city_name"
-    - "department_name"
-    - "job_title"
-    - "store_name"
-    - "gender_short"
-    - "BUSINESS_UNIT"
-  min_f1_gate: 0.70
-
-drift:
-  ks_stat_threshold: 0.15
-  p_value_threshold: 0.05
+retention:
+  max_runs_to_keep: 20

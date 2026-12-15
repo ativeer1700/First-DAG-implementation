@@ -1,33 +1,30 @@
 [project]
-name = "airflow"
-version = "0.1.0"
-description = "Add your description here"
+name = "ml-pipeline"
+version = "0.2.0"
+description = "Multi-database continuous ML training, inference, and drift monitoring pipeline on Apache Airflow"
 readme = "README.md"
-authors = [
-    { name = "spidy", email = "godhaativeer5@gmail.com" }
-]
 requires-python = ">=3.9"
 dependencies = [
     "apache-airflow>=3.0.6",
     "apache-airflow-providers-papermill>=3.11.0",
     "apache-airflow-providers-postgres>=6.2.0",
     "ipykernel>=6.31.0",
-    "joblib>=1.5.3",
-    "jupyter>=1.1.1",
-    "kaggle>=1.7.4.5",
+    "joblib>=1.4.0",
+    "jupyter>=1.1.0",
     "pandas>=2.1.4",
     "papermill>=2.6.0",
-    "psycopg2-binary>=2.9.12",
-    "pyarrow>=21.0.0",
-    "pyyaml>=6.0.3",
-    "scikit-learn>=1.6.1",
+    "psycopg2-binary>=2.9.10",
+    "pyarrow>=18.0.0",
+    "pymysql>=1.1.0",
+    "pyyaml>=6.0.2",
+    "scikit-learn>=1.6.1,<1.8",
     "scipy>=1.13.1",
     "sqlalchemy>=1.4.54",
 ]
 
-[project.scripts]
-airflow = "airflow:main"
-
 [build-system]
-requires = ["uv_build>=0.13.13,<0.14.0"]
-build-backend = "uv_build"
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]

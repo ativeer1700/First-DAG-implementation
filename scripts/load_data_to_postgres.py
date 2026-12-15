@@ -1,85 +1,140 @@
-"""Ingest MFG10YearTerminationData.csv into the dedicated ml-postgres database."""
+"""Manually load source CSV datasets into PostgreSQL (or other SQLAlchemy) profiles outside the pipeline."""
 
 from __future__ import annotations
 
-import os
+import argparse
+import sys
 from pathlib import Path
-from urllib.parse import quote_plus
+from typing import Any
 
 import pandas as pd
-from sqlalchemy import create_engine, text
-from sqlalchemy.engine import Engine
+from sqlalchemy import func, select
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = PROJECT_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from ml_pipeline.config import load_config, resolve_path  # noqa: E402
+from ml_pipeline.db import (  # noqa: E402
+    build_sa_table,
+    ensure_output_tables,
+    ensure_postgres_database,
+    get_engine,
+    validate_identifier,
+)
+
+DEFAULT_CSV_BY_PROFILE: dict[str, str] = {
+    "mfg_postgres": "/opt/airflow/data/MFG10YearTerminationData.csv",
+    "ibm_hr_postgres": "/opt/airflow/data/IBM_HR_Employee_Attrition.csv",
+}
 
 
-def load_dotenv_file(env_path: Path) -> dict[str, str]:
-    """Parse simple KEY=VALUE pairs from a .env file without extra dependencies."""
-    values: dict[str, str] = {}
-    if not env_path.exists():
-        return values
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        values[key.strip()] = value.strip().strip('"').strip("'")
-    return values
+def load_csv_into_raw_table(
+    engine: Any,
+    profile_name: str,
+    profile_cfg: dict[str, Any],
+    csv_path_override: str | Path | None = None,
+    replace: bool = True,
+) -> int:
+    """Read a CSV file and write it into the profile's raw source table."""
+    csv_spec = csv_path_override or DEFAULT_CSV_BY_PROFILE.get(profile_name)
+    if not csv_spec:
+        raise ValueError(
+            f"No CSV path provided for profile '{profile_name}'. Pass --csv /path/to/file.csv."
+        )
 
-
-def get_ml_engine(project_root: Path | None = None) -> tuple[Engine, str]:
-    """Create a SQLAlchemy Engine connected to host-mapped ml-postgres (port 5433)."""
-    root = project_root or Path(__file__).resolve().parents[1]
-    env_vars = load_dotenv_file(root / ".env")
-    pg_user = os.environ.get("ML_PG_USER") or env_vars.get("ML_PG_USER", "mluser")
-    pg_password = os.environ.get("ML_PG_PASSWORD") or env_vars.get(
-        "ML_PG_PASSWORD", "mlpassword"
-    )
-    pg_db = os.environ.get("ML_PG_DB") or env_vars.get("ML_PG_DB", "mldb")
-    pg_host = os.environ.get("ML_PG_HOST", "localhost")
-    pg_port = os.environ.get("ML_PG_PORT", "5433")
-
-    db_uri = (
-        f"postgresql+psycopg2://{quote_plus(pg_user)}:{quote_plus(pg_password)}"
-        f"@{pg_host}:{pg_port}/{pg_db}"
-    )
-    return create_engine(db_uri), f"{pg_host}:{pg_port}/{pg_db}"
-
-
-def ingest_raw_csv(project_root: Path | None = None) -> int:
-    """Load data/MFG10YearTerminationData.csv into raw_employee_terminations and verify row count."""
-    root = project_root or Path(__file__).resolve().parents[1]
-    csv_path = root / "data" / "MFG10YearTerminationData.csv"
+    csv_path = resolve_path(csv_spec)
     if not csv_path.exists():
-        raise FileNotFoundError(f"CSV dataset not found at {csv_path}")
+        raise FileNotFoundError(f"Source CSV not found at {csv_path}")
 
-    print(f"Reading CSV from {csv_path}...")
-    df = pd.read_csv(csv_path)
-    print(f"Loaded CSV shape: {df.shape}")
+    schema = None if engine.dialect.name == "sqlite" else profile_cfg.get("schema")
+    if schema:
+        validate_identifier(schema, "schema")
+    raw_table = validate_identifier(profile_cfg["tables"]["raw_table"], "raw_table")
 
-    engine, target_label = get_ml_engine(root)
-    table_name = "raw_employee_terminations"
+    df = pd.read_csv(csv_path, encoding="utf-8-sig")
+    if df.empty:
+        raise ValueError(f"CSV file {csv_path} is empty.")
 
-    print(f"Writing to PostgreSQL ({target_label}) table '{table_name}'...")
     df.to_sql(
-        name=table_name,
+        name=raw_table,
         con=engine,
-        if_exists="replace",
+        schema=schema,
+        if_exists="replace" if replace else "append",
         index=False,
         chunksize=5000,
     )
 
+    sa_tbl = build_sa_table(raw_table, schema=schema)
     with engine.connect() as conn:
-        row_count = int(conn.execute(text(f"SELECT COUNT(*) FROM {table_name}")).scalar_one())
+        return int(conn.execute(select(func.count()).select_from(sa_tbl)).scalar_one())
 
-    print(f"Verified PostgreSQL table '{table_name}' row count: {row_count}")
-    if row_count != len(df):
-        raise RuntimeError(
-            f"Row count mismatch: CSV had {len(df)} rows, Postgres has {row_count}"
+
+def ingest_profile(
+    config_path: str,
+    db_profile: str | None = None,
+    csv_path_override: str | None = None,
+) -> int:
+    """Create DB/output tables if missing and manually load CSV rows into raw_table."""
+    _, active_profile, profile_cfg = load_config(config_path, db_profile=db_profile)
+    ensure_postgres_database(profile_cfg)
+    engine, target_label = get_engine(profile_cfg)
+    try:
+        ensure_output_tables(engine, profile_cfg)
+        row_count = load_csv_into_raw_table(
+            engine,
+            active_profile,
+            profile_cfg,
+            csv_path_override=csv_path_override,
+            replace=True,
         )
-    return row_count
+        raw_table = profile_cfg["tables"]["raw_table"]
+        print(
+            f"[seed] profile={active_profile} | db={target_label} | "
+            f"table={raw_table} | rows={row_count}"
+        )
+        return row_count
+    finally:
+        engine.dispose()
 
 
 def main() -> None:
-    ingest_raw_csv()
+    parser = argparse.ArgumentParser(
+        description="Manually load source CSV datasets into configured database profiles."
+    )
+    parser.add_argument(
+        "--config",
+        default=str(PROJECT_ROOT / "config" / "config.yaml"),
+        help="Path to config.yaml",
+    )
+    parser.add_argument(
+        "--profile",
+        default="",
+        help="Specific database profile to load; omit to load database.active.",
+    )
+    parser.add_argument(
+        "--csv",
+        default="",
+        help="Explicit path to CSV file to load (uses built-in profile mapping when omitted).",
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Load datasets for every default profile defined in config.yaml.",
+    )
+    args = parser.parse_args()
+
+    if args.all:
+        cfg, _, _ = load_config(args.config)
+        for profile_name in (cfg.get("database") or {}).get("profiles", {}):
+            ingest_profile(args.config, db_profile=profile_name)
+    else:
+        ingest_profile(
+            args.config,
+            db_profile=args.profile or None,
+            csv_path_override=args.csv or None,
+        )
 
 
 if __name__ == "__main__":
