@@ -83,12 +83,17 @@ def run_training_and_gate(
     run_paths = get_run_paths(cfg, profile_name, effective_ts)
     model_paths = get_model_paths(cfg, profile_name, run_ts=run_ts)
 
-    if not run_paths.features_file.exists():
+    if not run_paths.train_features_file.exists():
         raise FileNotFoundError(
-            f"Features file not found at {run_paths.features_file}. Run Stage 1 first."
+            f"Historical training features file not found at {run_paths.train_features_file}. "
+            "Ensure raw_table contains labeled historical rows and run Stage 1 first."
         )
 
-    df = pd.read_parquet(run_paths.features_file)
+    df = pd.read_parquet(run_paths.train_features_file)
+    if df["target"].nunique() < 2:
+        raise ValueError(
+            "Historical training data must contain at least 2 distinct target classes to train."
+        )
     numeric_features = list(prep_cfg.get("numeric_features") or [])
     categorical_features = list(prep_cfg.get("categorical_features") or [])
     feature_cols = numeric_features + categorical_features

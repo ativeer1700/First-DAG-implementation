@@ -17,9 +17,13 @@ from sqlalchemy import (
     String,
     Table,
     Text,
+    and_,
+    cast,
+    column,
     create_engine,
     func,
     inspect,
+    or_,
     select,
     text,
 )
@@ -66,6 +70,20 @@ def build_sa_table(table_name: str, schema: str | None = None):
         quoted_name(safe_table, quote=True),
         schema=quoted_name(safe_schema, quote=True) if safe_schema else None,
     )
+
+
+def target_present_expr(target_col: str):
+    """SQLAlchemy expression matching rows with a non-null, non-empty target label."""
+    safe_col = validate_identifier(target_col, "target_column")
+    col = column(quoted_name(safe_col, quote=True))
+    return and_(col.is_not(None), func.trim(cast(col, String)) != "")
+
+
+def target_missing_expr(target_col: str):
+    """SQLAlchemy expression matching unlabeled prediction rows (NULL or blank target)."""
+    safe_col = validate_identifier(target_col, "target_column")
+    col = column(quoted_name(safe_col, quote=True))
+    return or_(col.is_(None), func.trim(cast(col, String)) == "")
 
 
 def _lookup_env(key: str, env_vars: dict[str, str], default: str = "") -> str:
@@ -190,6 +208,7 @@ def _prediction_columns() -> list[Column]:
         Column("model_version", String(256), nullable=True),
         Column("inference_run_ts", String(256), nullable=True),
         Column("predicted_at", String(64), nullable=True),
+        Column("prediction_source", String(64), nullable=True),
     ]
 
 
@@ -198,6 +217,8 @@ def _monitoring_columns() -> list[Column]:
         Column("run_ts", String(256), nullable=True),
         Column("db_profile", String(128), nullable=True),
         Column("checked_at", String(64), nullable=True),
+        Column("prediction_source", String(64), nullable=True),
+        Column("inference_rows", Integer, nullable=True),
         Column("max_ks_stat", Float, nullable=True),
         Column("max_psi", Float, nullable=True),
         Column("max_js_distance", Float, nullable=True),
@@ -263,14 +284,94 @@ def ensure_output_tables(engine: Engine, profile_cfg: dict[str, Any]) -> None:
     _sync_missing_columns(engine, mon_table_name, schema, mon_cols)
 
 
+def inspect_source_data_split(
+    engine: Engine,
+    profile_cfg: dict[str, Any],
+    target_label: str = "database",
+) -> dict[str, Any]:
+    """Validate source tables exist and inspect how historical training vs. new prediction rows route."""
+    tables_cfg = profile_cfg["tables"]
+    raw_table = validate_identifier(tables_cfg["raw_table"], "raw_table")
+    inf_table_raw = tables_cfg.get("inference_table")
+    inference_table = (
+        validate_identifier(str(inf_table_raw).strip(), "inference_table")
+        if inf_table_raw and str(inf_table_raw).strip()
+        else None
+    )
+
+    schema = None if engine.dialect.name == "sqlite" else profile_cfg.get("schema")
+    inspector = inspect(engine)
+
+    if not inspector.has_table(raw_table, schema=schema):
+        raise SourceTableError(
+            f"Source input table '{raw_table}' in {target_label} is missing. "
+            f"Populate '{raw_table}' before running the pipeline."
+        )
+
+    sa_raw = build_sa_table(raw_table, schema=schema)
+    with engine.connect() as conn:
+        raw_rows = int(conn.execute(select(func.count()).select_from(sa_raw)).scalar_one())
+
+    if raw_rows <= 0:
+        raise SourceTableError(
+            f"Source input table '{raw_table}' in {target_label} is empty (0 rows). "
+            f"Populate '{raw_table}' before running the pipeline."
+        )
+
+    inference_table_rows = 0
+    if inference_table:
+        if not inspector.has_table(inference_table, schema=schema):
+            raise SourceTableError(
+                f"Configured inference table '{inference_table}' in {target_label} is missing. "
+                f"Populate '{inference_table}' or set tables.inference_table to null in config.yaml."
+            )
+        sa_inf = build_sa_table(inference_table, schema=schema)
+        with engine.connect() as conn:
+            inference_table_rows = int(
+                conn.execute(select(func.count()).select_from(sa_inf)).scalar_one()
+            )
+
+    target_col = (profile_cfg.get("preprocessing") or {}).get("target_column")
+    raw_cols = {c["name"] for c in inspector.get_columns(raw_table, schema=schema)}
+    if target_col and target_col in raw_cols:
+        with engine.connect() as conn:
+            labeled_rows = int(
+                conn.execute(
+                    select(func.count())
+                    .select_from(sa_raw)
+                    .where(target_present_expr(target_col))
+                ).scalar_one()
+            )
+        unlabeled_raw_rows = raw_rows - labeled_rows
+    else:
+        labeled_rows = raw_rows
+        unlabeled_raw_rows = 0
+
+    if inference_table and inference_table_rows > 0:
+        prediction_source = "inference_table"
+    elif unlabeled_raw_rows > 0:
+        prediction_source = "null_target"
+    else:
+        prediction_source = "historical_fallback"
+
+    return {
+        "raw_table": raw_table,
+        "inference_table": inference_table,
+        "raw_rows": raw_rows,
+        "labeled_training_rows": labeled_rows,
+        "unlabeled_raw_rows": unlabeled_raw_rows,
+        "inference_table_rows": inference_table_rows,
+        "prediction_source": prediction_source,
+    }
+
+
 def bootstrap_and_preflight(
     config_path: str | Path = "/opt/airflow/config/config.yaml",
     db_profile: str | None = None,
 ) -> dict[str, Any]:
-    """Verify DB connectivity, validate a populated source input table, and ensure output tables exist."""
+    """Verify DB connectivity, validate populated source tables (no synthetic seeding), and ensure output tables exist."""
     _, active_profile, profile_cfg = load_config(config_path, db_profile=db_profile)
     engine, target_label = get_engine(profile_cfg)
-    raw_table = validate_identifier(profile_cfg["tables"]["raw_table"], "raw_table")
 
     try:
         try:
@@ -280,35 +381,17 @@ def bootstrap_and_preflight(
             if "does not exist" in str(exc).lower():
                 raise SourceTableError(
                     f"Target database in {target_label} does not exist; ensure the database and "
-                    f"source input table '{raw_table}' are provisioned before running the pipeline."
+                    f"source input tables are provisioned before running the pipeline."
                 ) from exc
             raise
 
-        schema = None if engine.dialect.name == "sqlite" else profile_cfg.get("schema")
-        inspector = inspect(engine)
-        if not inspector.has_table(raw_table, schema=schema):
-            raise SourceTableError(
-                f"Source input table '{raw_table}' in {target_label} is missing. "
-                f"Populate '{raw_table}' before running the pipeline."
-            )
-
-        sa_tbl = build_sa_table(raw_table, schema=schema)
-        with engine.connect() as conn:
-            row_count = int(conn.execute(select(func.count()).select_from(sa_tbl)).scalar_one())
-
-        if row_count <= 0:
-            raise SourceTableError(
-                f"Source input table '{raw_table}' in {target_label} is empty (0 rows). "
-                f"Populate '{raw_table}' before running the pipeline."
-            )
-
+        split_info = inspect_source_data_split(engine, profile_cfg, target_label=target_label)
         ensure_output_tables(engine, profile_cfg)
 
         return {
             "active_profile": active_profile,
             "target": target_label,
-            "raw_table": raw_table,
-            "raw_rows": row_count,
+            **split_info,
         }
     finally:
         engine.dispose()

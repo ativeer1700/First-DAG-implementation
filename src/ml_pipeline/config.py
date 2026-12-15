@@ -20,6 +20,8 @@ class RunPaths:
     profile: str
     run_ts: str
     run_dir: Path
+    train_features_file: Path
+    inference_features_file: Path
     features_file: Path
     staged_predictions_file: Path
     gate_report_file: Path
@@ -103,7 +105,9 @@ def get_run_paths(cfg: dict[str, Any], profile_name: str, run_ts: str) -> RunPat
         profile=profile_name,
         run_ts=safe_ts,
         run_dir=run_dir,
-        features_file=run_dir / "features.parquet",
+        train_features_file=run_dir / "train_features.parquet",
+        inference_features_file=run_dir / "inference_features.parquet",
+        features_file=run_dir / "train_features.parquet",
         staged_predictions_file=run_dir / "staged_predictions.parquet",
         gate_report_file=run_dir / "train_gate.json",
         drift_report_file=run_dir / "drift_status.json",
@@ -148,26 +152,45 @@ def get_model_paths(
     )
 
 
-def write_latest_run_pointer(cfg: dict[str, Any], profile_name: str, run_ts: str) -> None:
-    """Record the most recent Stage-1 run ID so standalone DAG triggers find features."""
+def write_latest_run_pointer(
+    cfg: dict[str, Any],
+    profile_name: str,
+    run_ts: str,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    """Record the most recent Stage-1 run ID and metadata so downstream runs resolve artifacts."""
     paths = get_run_paths(cfg, profile_name, run_ts)
     paths.latest_pointer_file.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = {"profile": profile_name, "run_ts": paths.run_ts}
+    if extra:
+        payload.update(extra)
     paths.latest_pointer_file.write_text(
-        json.dumps({"profile": profile_name, "run_ts": paths.run_ts}, indent=2),
+        json.dumps(payload, indent=2),
         encoding="utf-8",
     )
 
 
+def read_run_pointer(cfg: dict[str, Any], profile_name: str, run_ts: str) -> dict[str, Any]:
+    """Read Stage-1 pointer metadata for a profile if present."""
+    paths = get_run_paths(cfg, profile_name, run_ts)
+    if not paths.latest_pointer_file.exists():
+        return {}
+    try:
+        return json.loads(paths.latest_pointer_file.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
 def resolve_effective_run_ts(cfg: dict[str, Any], profile_name: str, run_ts: str) -> str:
-    """Return `run_ts` if its features exist, else fall back to the profile's latest run."""
+    """Return `run_ts` if its Stage-1 Parquet artifacts exist, else fall back to latest run."""
     candidate = get_run_paths(cfg, profile_name, run_ts)
-    if candidate.features_file.exists():
+    if candidate.train_features_file.exists() or candidate.inference_features_file.exists():
         return candidate.run_ts
     if candidate.latest_pointer_file.exists():
         pointer = json.loads(candidate.latest_pointer_file.read_text(encoding="utf-8"))
         latest_ts = str(pointer.get("run_ts", "")).strip()
         if latest_ts:
             latest_paths = get_run_paths(cfg, profile_name, latest_ts)
-            if latest_paths.features_file.exists():
+            if latest_paths.train_features_file.exists() or latest_paths.inference_features_file.exists():
                 return latest_ts
     return candidate.run_ts

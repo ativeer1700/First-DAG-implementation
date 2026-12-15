@@ -15,6 +15,7 @@ from ml_pipeline.config import (
     get_model_paths,
     get_run_paths,
     load_config,
+    read_run_pointer,
     resolve_effective_run_ts,
 )
 
@@ -40,14 +41,19 @@ def run_batch_inference(
             f"No promoted champion model found for profile '{profile_name}' at "
             f"{model_paths.champion_model_file}. Run training first."
         )
-    if not run_paths.features_file.exists():
+    if not run_paths.inference_features_file.exists():
         raise FileNotFoundError(
-            f"Features file not found at {run_paths.features_file}. Run feature engineering first."
+            f"Inference features file not found at {run_paths.inference_features_file}. "
+            "Run feature engineering first."
         )
 
     model = joblib.load(model_paths.champion_model_file)
     model_metadata = json.loads(model_paths.champion_metadata_file.read_text(encoding="utf-8"))
-    features_df = pd.read_parquet(run_paths.features_file)
+    features_df = pd.read_parquet(run_paths.inference_features_file)
+    assert "target" not in features_df.columns, "Inference features must not contain 'target' column"
+
+    pointer = read_run_pointer(cfg, profile_name, effective_ts)
+    prediction_source = str(pointer.get("prediction_source") or "historical_fallback")
 
     id_col = prep_cfg["id_column"]
     feature_cols = list(prep_cfg.get("numeric_features") or []) + list(
@@ -83,6 +89,7 @@ def run_batch_inference(
             "model_version": str(model_metadata.get("model_version", model_metadata["run_ts"])),
             "inference_run_ts": output_paths.run_ts,
             "predicted_at": datetime.now(timezone.utc).isoformat(),
+            "prediction_source": prediction_source,
         }
     )
     staged_df.to_parquet(output_paths.staged_predictions_file, index=False)
@@ -94,13 +101,15 @@ def run_batch_inference(
     )
 
     print(
-        f"[03_inference] profile={profile_name} | model_version={model_metadata.get('model_version')} | "
+        f"[03_inference] profile={profile_name} | source={prediction_source} | "
+        f"model_version={model_metadata.get('model_version')} | "
         f"rows={len(staged_df)} | counts={pred_counts} | mean_prob={mean_prob:.4f}"
     )
     return {
         "profile": profile_name,
         "run_ts": output_paths.run_ts,
         "features_run_ts": effective_ts,
+        "prediction_source": prediction_source,
         "staged_predictions_file": str(output_paths.staged_predictions_file),
         "rows": int(len(staged_df)),
         "pred_counts": pred_counts,

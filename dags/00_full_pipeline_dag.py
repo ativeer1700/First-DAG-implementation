@@ -44,14 +44,13 @@ DEFAULT_ARGS = {
     doc_md=(
         "### Unified One-Click Continuous Training & Drift Pipeline\n"
         "Reads `database.active` from `config/config.yaml` and runs the full ML lifecycle in one DAG Run:\n"
-        "1. `preflight_and_bootstrap`: Connects to active DB, verifies the raw source table exists and is populated "
-        "(fails safely if missing or empty), and ensures output/monitoring tables exist.\n"
-        "2. `stage_1_features`: Executes `notebooks/01_features.ipynb`.\n"
-        "3. `check_champion_exists`: If no champion exists (or `force_retrain=True`), runs initial training (`stage_2_initial_train`); "
+        "1. `preflight_and_bootstrap`: Connects to active DB, verifies the raw source table (and any configured `inference_table`) exist and are populated (fails safely if missing or empty; never seeds synthetic data), inspects historical vs. unlabeled rows, and ensures output/monitoring tables exist.\n"
+        "2. `stage_1_features`: Executes `notebooks/01_features.ipynb` to produce separated `train_features.parquet` (labeled historical) and `inference_features.parquet` (unlabeled new rows or historical with target removed).\n"
+        "3. `check_champion_exists`: If no champion exists (or `force_retrain=True`), runs initial training (`stage_2_initial_train`) strictly on `train_features.parquet`; "
         "otherwise skips redundant retraining and proceeds straight to scoring & drift monitoring.\n"
-        "4. `stage_3_inference`: Executes `notebooks/03_inference.ipynb` with the active champion.\n"
-        "5. `stage_4_release_and_monitor`: Executes `notebooks/04_release_and_monitor.ipynb` (idempotent DB release + KS/PSI/JS/Chi2/Prediction drift).\n"
-        "6. `stage_5_drift_retrain`: On drift, retrains challenger, validates against champion, and redeploys if promoted.\n"
+        "4. `stage_3_inference`: Executes `notebooks/03_inference.ipynb` on `inference_features.parquet` with the active champion.\n"
+        "5. `stage_4_release_and_monitor`: Executes `notebooks/04_release_and_monitor.ipynb` (idempotent DB release with `prediction_source` provenance + KS/PSI/JS/Chi2/Prediction drift between historical training baseline and new prediction data).\n"
+        "6. `stage_5_drift_retrain`: On drift, retrains challenger strictly on historical `train_features.parquet`, validates against champion, and redeploys if promoted.\n"
         "7. `cleanup_artifacts`: Prunes stale run folders and output notebooks."
     ),
     schedule="@daily",

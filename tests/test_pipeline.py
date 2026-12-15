@@ -203,12 +203,16 @@ class PipelineTests(unittest.TestCase):
             }
             cfg_file.write_text(yaml.safe_dump(cfg_data), encoding="utf-8")
 
-            # Run profile_a end-to-end
+            # Run profile_a end-to-end (all labeled -> historical_fallback strips target column for inference)
             pre = bootstrap_and_preflight(cfg_file)
             self.assertEqual(pre["raw_rows"], 180)
+            self.assertEqual(pre["prediction_source"], "historical_fallback")
 
             feat = run_feature_engineering(cfg_file, run_ts="run_1")
             self.assertEqual(feat["rows"], 180)
+            self.assertEqual(feat["prediction_source"], "historical_fallback")
+            inf_df = pd.read_parquet(feat["inference_features_file"])
+            self.assertNotIn("target", inf_df.columns)
 
             gate = run_training_and_gate(cfg_file, run_ts="run_1")
             self.assertTrue(gate["passed_gate"])
@@ -216,9 +220,11 @@ class PipelineTests(unittest.TestCase):
 
             inf = run_batch_inference(cfg_file, run_ts="run_1")
             self.assertEqual(inf["rows"], 180)
+            self.assertEqual(inf["prediction_source"], "historical_fallback")
 
             drift_res = release_and_monitor(cfg_file, run_ts="run_1")
             self.assertFalse(drift_res["drift_detected"])
+            self.assertEqual(drift_res["prediction_source"], "historical_fallback")
 
             # Retry same run_ts: predictions must remain idempotent (180 rows, not 360)
             release_and_monitor(cfg_file, run_ts="run_1")
@@ -484,6 +490,362 @@ class PipelineTests(unittest.TestCase):
                     with self.assertRaises(AirflowFailException) as ctx:
                         fn()
                     self.assertIn("missing", str(ctx.exception).lower())
+
+    def test_single_table_null_target_splits_historical_and_new_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db_file = tmp_dir / "split.sqlite"
+
+            hist_df = _make_synthetic_df(n_rows=140, shift=0.0)
+            new_df = _make_synthetic_df(n_rows=15, shift=0.0)
+            new_df["EmployeeNumber"] = np.arange(1001, 1016)
+            new_df["Attrition"] = [None] * 10 + [""] * 5  # Mixed SQL NULL and blank target
+
+            combined_df = pd.concat([hist_df, new_df], ignore_index=True)
+            _populate_raw_table(db_file, combined_df, table_name="raw_hr")
+
+            cfg_file = tmp_dir / "config.yaml"
+            cfg_file.write_text(
+                yaml.safe_dump(
+                    {
+                        "database": {
+                            "active": "company_db",
+                            "profiles": {
+                                "company_db": {
+                                    "dialect": "sqlite",
+                                    "database": str(db_file),
+                                    "tables": {
+                                        "raw_table": "raw_hr",
+                                        "inference_table": None,
+                                        "predictions_table": "ml_predictions",
+                                        "monitoring_table": "drift_monitoring_logs",
+                                    },
+                                    "preprocessing": {
+                                        "id_column": "EmployeeNumber",
+                                        "target_column": "Attrition",
+                                        "positive_label": "Yes",
+                                        "negative_label": "No",
+                                        "numeric_features": ["Age", "YearsAtCompany"],
+                                        "categorical_features": ["Department", "OverTime"],
+                                        "min_rows": 50,
+                                        "max_null_ratio": 0.4,
+                                    },
+                                    "model": {
+                                        "n_estimators": 40,
+                                        "max_depth": 6,
+                                        "min_samples_leaf": 2,
+                                        "gate_metric": "f1_score",
+                                        "min_gate_score": 0.65,
+                                        "champion_regression_tolerance": 0.02,
+                                    },
+                                    "drift": {
+                                        "ks_stat_threshold": 0.15,
+                                        "p_value_threshold": 0.05,
+                                        "psi_threshold": 0.25,
+                                        "js_distance_threshold": 0.15,
+                                        "unseen_category_threshold": 0.05,
+                                        "prediction_ks_threshold": 0.15,
+                                        "min_drifted_features_to_retrain": 1,
+                                    },
+                                }
+                            },
+                        },
+                        "paths": {
+                            "runs_dir": str(tmp_dir / "runs"),
+                            "models_dir": str(tmp_dir / "models"),
+                            "outputs_dir": str(tmp_dir / "outputs"),
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            pre = bootstrap_and_preflight(cfg_file)
+            self.assertEqual(pre["labeled_training_rows"], 140)
+            self.assertEqual(pre["unlabeled_raw_rows"], 15)
+            self.assertEqual(pre["prediction_source"], "null_target")
+
+            feat = run_feature_engineering(cfg_file, run_ts="null_split_1")
+            self.assertEqual(feat["prediction_source"], "null_target")
+            self.assertEqual(feat["train_rows"], 140)
+            self.assertEqual(feat["inference_rows"], 15)
+            train_df = pd.read_parquet(feat["train_features_file"])
+            inf_df = pd.read_parquet(feat["inference_features_file"])
+            self.assertEqual(len(train_df), 140)
+            self.assertIn("target", train_df.columns)
+            self.assertEqual(len(inf_df), 15)
+            self.assertNotIn("target", inf_df.columns)
+
+            gate = run_training_and_gate(cfg_file, run_ts="null_split_1")
+            self.assertTrue(gate["promoted"])
+
+            inf = run_batch_inference(cfg_file, run_ts="null_split_1")
+            self.assertEqual(inf["rows"], 15)
+            self.assertEqual(inf["prediction_source"], "null_target")
+
+            drift_res = release_and_monitor(cfg_file, run_ts="null_split_1")
+            self.assertEqual(drift_res["prediction_source"], "null_target")
+            self.assertEqual(drift_res["inference_rows"], 15)
+
+            _, _, pcfg = load_config(cfg_file)
+            eng, _ = get_engine(pcfg)
+            with eng.connect() as conn:
+                sources = [
+                    r[0]
+                    for r in conn.execute(text("SELECT DISTINCT prediction_source FROM ml_predictions")).fetchall()
+                ]
+                pred_cnt = conn.execute(text("SELECT COUNT(*) FROM ml_predictions")).scalar_one()
+                mon_row = conn.execute(
+                    text("SELECT prediction_source, inference_rows FROM drift_monitoring_logs")
+                ).fetchone()
+            eng.dispose()
+            self.assertEqual(sources, ["null_target"])
+            self.assertEqual(pred_cnt, 15)
+            self.assertEqual(mon_row[0], "null_target")
+            self.assertEqual(mon_row[1], 15)
+
+    def test_dedicated_inference_table_and_longitudinal_snapshot_routing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db_file = tmp_dir / "dedicated.sqlite"
+
+            # Longitudinal snapshots: Employee 1 has 2014 & 2015 labeled history in raw_hr
+            hist_df = pd.DataFrame(
+                {
+                    "EmployeeID": [1, 1] + list(range(2, 102)),
+                    "recorddate_key": ["12/31/2014", "12/31/2015"] + ["12/31/2015"] * 100,
+                    "age": [30, 31] + [28 + (i % 30) for i in range(100)],
+                    "length_of_service": [2, 3] + [1 + (i % 15) for i in range(100)],
+                    "Department": ["Sales", "Sales"] + [
+                        "Sales" if i % 2 == 0 else "R&D" for i in range(100)
+                    ],
+                    "STATUS": ["ACTIVE", "TERMINATED"] + [
+                        "TERMINATED" if (28 + (i % 30)) > 42 else "ACTIVE" for i in range(100)
+                    ],
+                }
+            )
+            _populate_raw_table(db_file, hist_df, table_name="historical_employees")
+
+            cfg_file = tmp_dir / "config.yaml"
+            cfg_file.write_text(
+                yaml.safe_dump(
+                    {
+                        "database": {
+                            "active": "corp_db",
+                            "profiles": {
+                                "corp_db": {
+                                    "dialect": "sqlite",
+                                    "database": str(db_file),
+                                    "tables": {
+                                        "raw_table": "historical_employees",
+                                        "inference_table": "current_employees",
+                                        "predictions_table": "ml_predictions",
+                                        "monitoring_table": "drift_monitoring_logs",
+                                    },
+                                    "preprocessing": {
+                                        "id_column": "EmployeeID",
+                                        "target_column": "STATUS",
+                                        "positive_label": "TERMINATED",
+                                        "negative_label": "ACTIVE",
+                                        "snapshot_date_column": "recorddate_key",
+                                        "derived_features": [
+                                            {
+                                                "name": "hire_age",
+                                                "op": "subtract",
+                                                "left": "age",
+                                                "right": "length_of_service",
+                                            }
+                                        ],
+                                        "numeric_features": ["age", "length_of_service", "hire_age"],
+                                        "categorical_features": ["Department"],
+                                        "min_rows": 50,
+                                        "max_null_ratio": 0.4,
+                                    },
+                                    "model": {
+                                        "n_estimators": 40,
+                                        "max_depth": 6,
+                                        "min_samples_leaf": 2,
+                                        "gate_metric": "f1_score",
+                                        "min_gate_score": 0.65,
+                                        "champion_regression_tolerance": 0.02,
+                                    },
+                                    "drift": {
+                                        "ks_stat_threshold": 0.15,
+                                        "p_value_threshold": 0.05,
+                                        "psi_threshold": 0.25,
+                                        "js_distance_threshold": 0.15,
+                                        "unseen_category_threshold": 0.05,
+                                        "prediction_ks_threshold": 0.15,
+                                        "min_drifted_features_to_retrain": 1,
+                                    },
+                                }
+                            },
+                        },
+                        "paths": {
+                            "runs_dir": str(tmp_dir / "runs"),
+                            "models_dir": str(tmp_dir / "models"),
+                            "outputs_dir": str(tmp_dir / "outputs"),
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Missing configured inference_table must fail loudly (no synthetic fallback)
+            with self.assertRaises(SourceTableError) as missing_inf_ctx:
+                bootstrap_and_preflight(cfg_file)
+            self.assertIn("current_employees", str(missing_inf_ctx.exception))
+
+            # Populate current_employees WITHOUT target_column and with < min_rows (8 rows, shifted age/dept)
+            new_batch = pd.DataFrame(
+                {
+                    "EmployeeID": np.arange(5001, 5009),
+                    "age": [62, 64, 61, 65, 63, 60, 66, 62],
+                    "length_of_service": [20, 22, 19, 25, 21, 18, 24, 20],
+                    "Department": ["Operations"] * 8,
+                }
+            )
+            _populate_raw_table(db_file, new_batch, table_name="current_employees")
+
+            pre = bootstrap_and_preflight(cfg_file)
+            self.assertEqual(pre["prediction_source"], "inference_table")
+            self.assertEqual(pre["inference_table_rows"], 8)
+
+            feat = run_feature_engineering(cfg_file, run_ts="corp_1")
+            self.assertEqual(feat["prediction_source"], "inference_table")
+            self.assertEqual(feat["train_rows"], 101)  # 101 unique historical employees
+            self.assertEqual(feat["inference_rows"], 8)
+
+            # Verify EmployeeID=1 kept latest snapshot (age=31, target=1) in historical train_features
+            train_df = pd.read_parquet(feat["train_features_file"])
+            emp1 = train_df[train_df["EmployeeID"] == 1].iloc[0]
+            self.assertEqual(emp1["age"], 31)
+            self.assertEqual(emp1["target"], 1)
+
+            gate = run_training_and_gate(cfg_file, run_ts="corp_1")
+            self.assertTrue(gate["promoted"])
+
+            inf = run_batch_inference(cfg_file, run_ts="corp_1")
+            self.assertEqual(inf["rows"], 8)
+            self.assertEqual(inf["prediction_source"], "inference_table")
+
+            # Drift compares historical baseline (train_features) against the 8 new inference_table rows
+            drift_res = release_and_monitor(cfg_file, run_ts="corp_1")
+            self.assertTrue(drift_res["drift_detected"])
+            self.assertEqual(drift_res["prediction_source"], "inference_table")
+            self.assertEqual(drift_res["inference_rows"], 8)
+            self.assertIn("age", drift_res["drifted_features"])
+            self.assertIn("Department", drift_res["drifted_categories"])
+
+    def test_same_employee_labeled_history_and_null_latest_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db_file = tmp_dir / "longitudinal_split.sqlite"
+            rows = pd.DataFrame(
+                {
+                    "EmployeeID": [1, 1] + list(range(2, 62)),
+                    "recorddate_key": ["12/31/2014", "12/31/2015"] + ["12/31/2015"] * 60,
+                    "age": [35, 36] + [25 + (i % 35) for i in range(60)],
+                    "length_of_service": [4, 5] + [1 + (i % 15) for i in range(60)],
+                    "Department": ["Sales", "Sales"] + ["R&D" if i % 2 else "Sales" for i in range(60)],
+                    "STATUS": ["ACTIVE", None] + [
+                        "TERMINATED" if i % 3 == 0 else "ACTIVE" for i in range(60)
+                    ],
+                }
+            )
+            _populate_raw_table(db_file, rows, table_name="raw_emp")
+
+            cfg_file = tmp_dir / "config.yaml"
+            cfg_file.write_text(
+                yaml.safe_dump(
+                    {
+                        "database": {
+                            "active": "long_db",
+                            "profiles": {
+                                "long_db": {
+                                    "dialect": "sqlite",
+                                    "database": str(db_file),
+                                    "tables": {
+                                        "raw_table": "raw_emp",
+                                        "inference_table": None,
+                                        "predictions_table": "ml_predictions",
+                                        "monitoring_table": "drift_monitoring_logs",
+                                    },
+                                    "preprocessing": {
+                                        "id_column": "EmployeeID",
+                                        "target_column": "STATUS",
+                                        "positive_label": "TERMINATED",
+                                        "negative_label": "ACTIVE",
+                                        "snapshot_date_column": "recorddate_key",
+                                        "numeric_features": ["age", "length_of_service"],
+                                        "categorical_features": ["Department"],
+                                        "min_rows": 50,
+                                        "max_null_ratio": 0.4,
+                                    },
+                                }
+                            },
+                        },
+                        "paths": {
+                            "runs_dir": str(tmp_dir / "runs"),
+                            "models_dir": str(tmp_dir / "models"),
+                            "outputs_dir": str(tmp_dir / "outputs"),
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            feat = run_feature_engineering(cfg_file, run_ts="long_1")
+            self.assertEqual(feat["prediction_source"], "null_target")
+            train_df = pd.read_parquet(feat["train_features_file"])
+            inf_df = pd.read_parquet(feat["inference_features_file"])
+
+            emp1_train = train_df[train_df["EmployeeID"] == 1].iloc[0]
+            emp1_inf = inf_df[inf_df["EmployeeID"] == 1].iloc[0]
+            self.assertEqual(emp1_train["age"], 35)
+            self.assertEqual(emp1_train["target"], 0)
+            self.assertEqual(emp1_inf["age"], 36)
+            self.assertNotIn("target", inf_df.columns)
+
+    def test_preflight_errors_when_database_missing(self) -> None:
+        from unittest.mock import MagicMock, patch
+
+        from sqlalchemy.exc import OperationalError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "config.yaml"
+            cfg_file.write_text(
+                yaml.safe_dump(
+                    {
+                        "database": {
+                            "active": "missing_pg",
+                            "profiles": {
+                                "missing_pg": {
+                                    "dialect": "postgresql+psycopg2",
+                                    "host": "ml-postgres",
+                                    "port": 5432,
+                                    "database": "does_not_exist_db",
+                                    "tables": {
+                                        "raw_table": "raw_hr",
+                                        "predictions_table": "ml_predictions",
+                                        "monitoring_table": "drift_monitoring_logs",
+                                    },
+                                }
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            fake_engine = MagicMock()
+            fake_engine.connect.side_effect = OperationalError(
+                "SELECT 1", {}, Exception('FATAL: database "does_not_exist_db" does not exist')
+            )
+            with patch("ml_pipeline.db.get_engine", return_value=(fake_engine, "missing")):
+                with self.assertRaises(SourceTableError) as ctx:
+                    bootstrap_and_preflight(cfg_file)
+                self.assertIn("does not exist", str(ctx.exception).lower())
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ from ml_pipeline.config import (
     get_model_paths,
     get_run_paths,
     load_config,
+    read_run_pointer,
     resolve_effective_run_ts,
     resolve_path,
 )
@@ -276,8 +277,15 @@ def release_and_monitor(
     model_paths = get_model_paths(cfg, profile_name)
 
     staged_df = pd.read_parquet(stage_paths.staged_predictions_file)
-    current_df = pd.read_parquet(feature_paths.features_file)
+    current_df = pd.read_parquet(feature_paths.inference_features_file)
     reference_df = pd.read_parquet(model_paths.champion_ref_features_file)
+
+    if "prediction_source" in staged_df.columns and len(staged_df) > 0:
+        prediction_source = str(staged_df["prediction_source"].iloc[0])
+    else:
+        pointer = read_run_pointer(cfg, profile_name, effective_ts)
+        prediction_source = str(pointer.get("prediction_source") or "historical_fallback")
+    inference_rows = int(len(staged_df))
 
     numeric_features = list(prep_cfg.get("numeric_features") or [])
     categorical_features = list(prep_cfg.get("categorical_features") or [])
@@ -361,6 +369,8 @@ def release_and_monitor(
                     "run_ts": stage_paths.run_ts,
                     "db_profile": profile_name,
                     "checked_at": checked_at,
+                    "prediction_source": prediction_source,
+                    "inference_rows": inference_rows,
                     "max_ks_stat": round(float(max_ks_stat), 6),
                     "max_psi": round(float(max_psi), 6),
                     "max_js_distance": round(float(max_js_distance), 6),
@@ -390,6 +400,8 @@ def release_and_monitor(
         "db_target": target_label,
         "run_ts": stage_paths.run_ts,
         "checked_at": checked_at,
+        "prediction_source": prediction_source,
+        "inference_rows": inference_rows,
         "max_ks_stat": round(float(max_ks_stat), 6),
         "max_psi": round(float(max_psi), 6),
         "max_js_distance": round(float(max_js_distance), 6),
@@ -414,8 +426,8 @@ def release_and_monitor(
     report_file.write_text(json.dumps(drift_report, indent=2), encoding="utf-8")
 
     print(
-        f"[04_release_and_monitor] profile={profile_name} | published={len(staged_df)} | "
-        f"drift_detected={drift_detected} | max_ks={max_ks_stat:.4f} | "
+        f"[04_release_and_monitor] profile={profile_name} | source={prediction_source} | "
+        f"published={len(staged_df)} | drift_detected={drift_detected} | max_ks={max_ks_stat:.4f} | "
         f"max_psi={max_psi:.4f} | max_js={max_js_distance:.4f} | "
         f"pred_drift={prediction_drift_detected}"
     )

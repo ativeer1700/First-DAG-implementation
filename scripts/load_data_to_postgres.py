@@ -30,14 +30,15 @@ DEFAULT_CSV_BY_PROFILE: dict[str, str] = {
 }
 
 
-def load_csv_into_raw_table(
+def load_csv_into_table(
     engine: Any,
     profile_name: str,
     profile_cfg: dict[str, Any],
+    table_name: str,
     csv_path_override: str | Path | None = None,
     replace: bool = True,
 ) -> int:
-    """Read a CSV file and write it into the profile's raw source table."""
+    """Read a CSV file and write it into the specified table in the profile's database."""
     csv_spec = csv_path_override or DEFAULT_CSV_BY_PROFILE.get(profile_name)
     if not csv_spec:
         raise ValueError(
@@ -51,14 +52,14 @@ def load_csv_into_raw_table(
     schema = None if engine.dialect.name == "sqlite" else profile_cfg.get("schema")
     if schema:
         validate_identifier(schema, "schema")
-    raw_table = validate_identifier(profile_cfg["tables"]["raw_table"], "raw_table")
+    safe_table = validate_identifier(table_name, "table")
 
     df = pd.read_csv(csv_path, encoding="utf-8-sig")
     if df.empty:
         raise ValueError(f"CSV file {csv_path} is empty.")
 
     df.to_sql(
-        name=raw_table,
+        name=safe_table,
         con=engine,
         schema=schema,
         if_exists="replace" if replace else "append",
@@ -66,17 +67,37 @@ def load_csv_into_raw_table(
         chunksize=5000,
     )
 
-    sa_tbl = build_sa_table(raw_table, schema=schema)
+    sa_tbl = build_sa_table(safe_table, schema=schema)
     with engine.connect() as conn:
         return int(conn.execute(select(func.count()).select_from(sa_tbl)).scalar_one())
+
+
+def load_csv_into_raw_table(
+    engine: Any,
+    profile_name: str,
+    profile_cfg: dict[str, Any],
+    csv_path_override: str | Path | None = None,
+    replace: bool = True,
+) -> int:
+    """Read a CSV file and write it into the profile's raw source table."""
+    raw_table = validate_identifier(profile_cfg["tables"]["raw_table"], "raw_table")
+    return load_csv_into_table(
+        engine=engine,
+        profile_name=profile_name,
+        profile_cfg=profile_cfg,
+        table_name=raw_table,
+        csv_path_override=csv_path_override,
+        replace=replace,
+    )
 
 
 def ingest_profile(
     config_path: str,
     db_profile: str | None = None,
     csv_path_override: str | None = None,
+    inference_csv_override: str | None = None,
 ) -> int:
-    """Create DB/output tables if missing and manually load CSV rows into raw_table."""
+    """Create DB/output tables if missing and manually load CSV rows into raw_table (and optional inference_table)."""
     _, active_profile, profile_cfg = load_config(config_path, db_profile=db_profile)
     ensure_postgres_database(profile_cfg)
     engine, target_label = get_engine(profile_cfg)
@@ -94,6 +115,24 @@ def ingest_profile(
             f"[seed] profile={active_profile} | db={target_label} | "
             f"table={raw_table} | rows={row_count}"
         )
+        if inference_csv_override:
+            inf_table = profile_cfg["tables"].get("inference_table")
+            if not inf_table:
+                raise ValueError(
+                    f"--inference-csv was passed, but profile '{active_profile}' has tables.inference_table unset."
+                )
+            inf_count = load_csv_into_table(
+                engine,
+                active_profile,
+                profile_cfg,
+                table_name=str(inf_table),
+                csv_path_override=inference_csv_override,
+                replace=True,
+            )
+            print(
+                f"[seed] profile={active_profile} | db={target_label} | "
+                f"inference_table={inf_table} | rows={inf_count}"
+            )
         return row_count
     finally:
         engine.dispose()
@@ -116,7 +155,12 @@ def main() -> None:
     parser.add_argument(
         "--csv",
         default="",
-        help="Explicit path to CSV file to load (uses built-in profile mapping when omitted).",
+        help="Explicit path to raw CSV file to load (uses built-in profile mapping when omitted).",
+    )
+    parser.add_argument(
+        "--inference-csv",
+        default="",
+        help="Optional explicit path to an unlabeled CSV file for tables.inference_table.",
     )
     parser.add_argument(
         "--all",
@@ -134,6 +178,7 @@ def main() -> None:
             args.config,
             db_profile=args.profile or None,
             csv_path_override=args.csv or None,
+            inference_csv_override=args.inference_csv or None,
         )
 
 

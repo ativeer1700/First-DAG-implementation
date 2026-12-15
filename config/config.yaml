@@ -20,6 +20,8 @@ database:
       airflow_conn_id: ""
       tables:
         raw_table: "raw_employee_terminations"
+        # Optional dedicated unlabeled scoring table (omit or set null to split raw_table by NULL target)
+        inference_table: null
         predictions_table: "ml_predictions"
         monitoring_table: "drift_monitoring_logs"
       preprocessing:
@@ -83,6 +85,8 @@ database:
       airflow_conn_id: ""
       tables:
         raw_table: "raw_ibm_hr_attrition"
+        # Optional dedicated unlabeled scoring table (omit or set null to split raw_table by NULL target)
+        inference_table: null
         predictions_table: "ml_predictions"
         monitoring_table: "drift_monitoring_logs"
       preprocessing:

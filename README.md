@@ -1,64 +1,33 @@
-# Multi-Database Continuous ML & Drift Detection Pipeline
+# Multi-Database Continuous ML Pipeline on Apache Airflow
 
-End-to-end employee attrition prediction, drift monitoring, and automated self-healing retraining pipeline orchestrated on **Apache Airflow 3** + **Docker** + **PostgreSQL**.
+Production-ready Apache Airflow + Papermill + PostgreSQL ML pipeline supporting multi-database profiles, automated historical vs. new prediction routing, quality & challenger-champion gates, idempotent releases, and multi-modal statistical drift detection (KS, PSI, Jensen–Shannon, Chi-Square, unseen categories, and prediction drift).
 
----
+## Key Capabilities
 
-## Architecture & DAGs
+- **Real-Company Data Separation (`src/ml_pipeline/db.py`, `src/ml_pipeline/features.py`):**
+  - Automatically routes historical labeled training data (`train_features.parquet`) vs. new unlabeled prediction data (`inference_features.parquet`) via a 3-tier strategy:
+    1. Dedicated `tables.inference_table` (when configured in `config/config.yaml` and populated),
+    2. Single-table `NULL`/blank `target_column` split inside `tables.raw_table`, or
+    3. `historical_fallback` (explicitly removing the target column from historical data when no unlabeled rows are present).
+  - Fails fast with `SourceTableError` when the target database or required tables are missing or empty—never seeds or fabricates synthetic data.
+- **Database-Agnostic Core (`src/ml_pipeline/`):** Reusable SQLAlchemy Core modules supporting PostgreSQL and SQLite across profiles (`mfg_postgres`, `ibm_hr_postgres`).
+- **Automated Model Governance (`src/ml_pipeline/train.py`):** Stratified training, configurable quality metric gates (`f1_score` / `roc_auc`), challenger-vs-champion regression checks, and atomic promotion.
+- **Multi-Modal Drift & Self-Healing Retraining (`src/ml_pipeline/drift.py`, `dags/00_full_pipeline_dag.py`):** Compares historical training baselines against incoming inference batches and triggers retraining strictly on historical labeled rows when drift occurs.
 
-Four Airflow DAGs are registered (all unpaused on creation):
+See [docs/DEPLOYMENT_ARCHITECTURE.md](docs/DEPLOYMENT_ARCHITECTURE.md) for the complete deployment plan, routing rules, and operational guide.
 
-| DAG ID | Purpose | Trigger Mode |
-|---|---|---|
-| **`00_full_pipeline_dag`** *(Recommended)* | **One-click end-to-end pipeline** running strict preflight/DB validation → feature engineering → training + quality/champion gate → batch inference → DB publish + multi-modal drift monitoring → conditional drift retrain + redeploy → artifact retention cleanup inside a single DAG Run (`TaskGroup`s). | `@daily` or **1 click in Airflow UI** |
-| **`01_features_dag`** | Standalone Stage 1 (preflight + feature extraction), chaining into `02` → `03`. | Manual |
-| **`02_train_model_dag`** | Standalone Stage 2 (training + challenger/champion gate), optionally chaining into `03`. | Manual / Chained |
-| **`03_inference_release_dag`** | Standalone Stages 3 & 4 (batch inference, DB publish, drift monitoring), chaining into `02` on drift. | Manual / Chained |
+## Quick Verification
 
----
+Run the unit and integration test suite:
 
-## Switching Databases via `config/config.yaml`
-
-Open [config/config.yaml](config/config.yaml) and change a single field — `database.active`:
-
-```yaml
-database:
-  # Switch between "mfg_postgres" and "ibm_hr_postgres" (or add a custom profile)
-  active: "mfg_postgres"
+```bash
+.venv/bin/python -m unittest -v tests/test_pipeline.py
 ```
 
-Included PostgreSQL profiles (pipeline preflight strictly verifies the source table is already present and populated—it never loads CSVs automatically, and stops safely with an explicit error if missing or empty):
-1. **`mfg_postgres`** (`mldb.raw_employee_terminations`) — manufacturing employee records, deduplicated to latest snapshot per `EmployeeID`, predicting `STATUS = TERMINATED`.
-2. **`ibm_hr_postgres`** (`ibm_mldb.raw_ibm_hr_attrition`) — IBM HR Analytics employee records, predicting `Attrition = Yes`.
+Manual CSV ingestion (no auto-seeding):
 
-Because `./config` is volume-mounted at `/opt/airflow/config`, saving `config/config.yaml` and clicking **Trigger DAG** on `00_full_pipeline_dag` in the Airflow UI (`http://localhost:8080`) immediately runs the entire pipeline against the newly selected database — **no code changes or container restarts required**. Each profile isolates its own champion/versioned models under `data/models/<profile>/`.
-
----
-
-## Drift Detection Algorithms & Why Each Is Used
-
-* **Numeric Features (`ks_2samp` + `PSI`):** Non-parametric 2-sample Kolmogorov-Smirnov test requires **both** effect size (`ks_stat > 0.15`) **and** significance (`p_value < 0.05`) to avoid false alarms on large datasets, paired with 10-bin **Population Stability Index (PSI > 0.25)** (with discrete-category handling for low-cardinality integer ratings).
-* **Categorical Features (`Jensen-Shannon` + `Chi-Square` + `PSI` + `Unseen Share`):** Since KS tests do not apply to unordered categories, categorical features are monitored using symmetric Jensen-Shannon distance, expected-count-grouped Chi-Square Goodness-of-Fit, categorical PSI, and unseen-category share.
-* **Prediction Drift (`ks_2samp` + `PSI` on probabilities):** Monitors shifts in `termination_probability` between training reference predictions and current batch scores to catch interaction shifts even before delayed ground-truth labels arrive.
-
----
-
-## Quick Start (One-Click Ready)
-
-1. Build and start the stack:
-   ```bash
-   docker compose up -d --build
-   ```
-2. Ensure your configured PostgreSQL source table in `config/config.yaml` is populated (for local sample testing, you can load the sample datasets manually with `python scripts/load_data_to_postgres.py --all`).
-3. Open Airflow UI at `http://localhost:8080` (credentials from `.env` / default `airflow` / `airflow`).
-4. Click **Trigger DAG (▶)** on **`00_full_pipeline_dag`**.
-5. To test automated drift detection & self-healing retraining from host:
-   ```bash
-   python scripts/simulate_drift.py apply
-   # Trigger 00_full_pipeline_dag in Airflow UI to observe drift detection + retrain + redeploy
-   python scripts/simulate_drift.py restore
-   ```
-6. Run unit & DAG tests:
-   ```bash
-   python -m unittest discover -s tests -v
-   ```
+```bash
+python scripts/load_data_to_postgres.py --profile mfg_postgres
+# Or with a dedicated unlabeled inference CSV when tables.inference_table is configured:
+python scripts/load_data_to_postgres.py --profile mfg_postgres --inference-csv path/to/new_employees.csv
+```
