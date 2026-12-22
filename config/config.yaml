@@ -20,8 +20,9 @@ database:
       airflow_conn_id: ""
       tables:
         raw_table: "raw_employee_terminations"
-        # Optional dedicated unlabeled scoring table (omit or set null to split raw_table by NULL target)
+        # Optional dedicated unlabeled scoring table (omit or set null to auto-discover or use 80/20 split)
         inference_table: null
+        auto_discover_inference: true
         predictions_table: "ml_predictions"
         monitoring_table: "drift_monitoring_logs"
       preprocessing:
@@ -30,6 +31,8 @@ database:
         positive_label: "TERMINATED"
         negative_label: "ACTIVE"
         snapshot_date_column: "recorddate_key"
+        split_test_size: 0.20
+        split_random_state: 42
         drop_columns:
           - "termreason_desc"
           - "termtype_desc"
@@ -85,8 +88,9 @@ database:
       airflow_conn_id: ""
       tables:
         raw_table: "raw_ibm_hr_attrition"
-        # Optional dedicated unlabeled scoring table (omit or set null to split raw_table by NULL target)
+        # Optional dedicated unlabeled scoring table (omit or set null to auto-discover or use 80/20 split)
         inference_table: null
+        auto_discover_inference: true
         predictions_table: "ml_predictions"
         monitoring_table: "drift_monitoring_logs"
       preprocessing:
@@ -95,6 +99,8 @@ database:
         positive_label: "Yes"
         negative_label: "No"
         snapshot_date_column: null
+        split_test_size: 0.20
+        split_random_state: 42
         drop_columns:
           - "EmployeeCount"
           - "Over18"
@@ -139,6 +145,16 @@ database:
         unseen_category_threshold: 0.05
         prediction_ks_threshold: 0.15
         min_drifted_features_to_retrain: 1
+
+mlflow:
+  enabled: true
+  # Airflow containers talk to the external host server via host.docker.internal:5001;
+  # host scripts automatically resolve this to localhost:5001.
+  tracking_uri: "http://host.docker.internal:5001"
+  experiment_prefix: "mlops"
+  model_name_prefix: "attrition"
+  strict: false
+  request_timeout_sec: 15
 
 paths:
   runs_dir: "/opt/airflow/data/runs"

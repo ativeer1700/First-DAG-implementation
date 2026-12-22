@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,6 +47,18 @@ class ModelPaths:
     version_ref_features_file: Path | None
     version_ref_predictions_file: Path | None
     version_metadata_file: Path | None
+
+
+@dataclass(frozen=True)
+class MLflowConfig:
+    """Resolved MLflow tracking and Model Registry settings for a profile."""
+
+    enabled: bool
+    tracking_uri: str
+    experiment_name: str
+    registered_model_name: str
+    strict: bool
+    request_timeout_sec: int
 
 
 def sanitize_run_id(run_id: str) -> str:
@@ -135,13 +148,13 @@ def get_model_paths(
         profile=profile_name,
         profile_dir=profile_dir,
         champion_dir=champion_dir,
-        champion_model_file=champion_dir / "approved_model.joblib",
+        champion_model_file=champion_dir / "approved_model.pkl",
         champion_ref_features_file=champion_dir / "reference_features.parquet",
         champion_ref_predictions_file=champion_dir / "reference_predictions.parquet",
         champion_metadata_file=champion_dir / "model_metadata.json",
         versions_dir=versions_dir,
         version_dir=version_dir,
-        version_model_file=(version_dir / "approved_model.joblib") if version_dir else None,
+        version_model_file=(version_dir / "approved_model.pkl") if version_dir else None,
         version_ref_features_file=(
             (version_dir / "reference_features.parquet") if version_dir else None
         ),
@@ -194,3 +207,40 @@ def resolve_effective_run_ts(cfg: dict[str, Any], profile_name: str, run_ts: str
             if latest_paths.train_features_file.exists() or latest_paths.inference_features_file.exists():
                 return latest_ts
     return candidate.run_ts
+
+
+def resolve_mlflow_tracking_uri(raw_uri: str) -> str:
+    """Translate Docker host aliases to localhost when executing on the host machine."""
+    uri = str(raw_uri or "").strip()
+    if not uri:
+        uri = "http://host.docker.internal:5001"
+    if not Path("/opt/airflow").exists():
+        uri = uri.replace("://host.docker.internal", "://localhost")
+    return uri
+
+
+def get_mlflow_config(cfg: dict[str, Any], profile_name: str) -> MLflowConfig:
+    """Resolve MLflow tracking URI, experiment name, and registry model name for a profile."""
+    mlflow_cfg = cfg.get("mlflow")
+    has_section = isinstance(mlflow_cfg, dict)
+    section = mlflow_cfg or {}
+
+    # Minimal test configs without an `mlflow` block skip MLflow unless explicitly opted in.
+    enabled = bool(section.get("enabled", False)) if not has_section else bool(section.get("enabled", True))
+    env_uri = os.environ.get("MLFLOW_TRACKING_URI", "").strip()
+    raw_uri = env_uri or str(section.get("tracking_uri") or "http://host.docker.internal:5001")
+    tracking_uri = resolve_mlflow_tracking_uri(raw_uri)
+
+    exp_prefix = str(section.get("experiment_prefix") or "mlops").strip()
+    model_prefix = str(section.get("model_name_prefix") or "attrition").strip()
+    strict = bool(section.get("strict", False))
+    timeout_sec = int(section.get("request_timeout_sec", 15))
+
+    return MLflowConfig(
+        enabled=enabled,
+        tracking_uri=tracking_uri,
+        experiment_name=f"{exp_prefix}_{profile_name}",
+        registered_model_name=f"{model_prefix}_{profile_name}",
+        strict=strict,
+        request_timeout_sec=timeout_sec,
+    )

@@ -36,10 +36,12 @@ DEFAULT_ARGS = {
     dag_id="03_inference_release_dag",
     description="Standalone Stages 3 & 4: batch inference, idempotent DB release, and drift-triggered retraining.",
     doc_md=(
-        "### Stages 3 & 4 — Inference, Release & Self-Healing Drift Monitoring DAG\n"
-        "1. `run_inference`: Executes `notebooks/03_inference.ipynb` with sanity assertions.\n"
+        "### Stages 3 & 4 — Inference, In-Place Release & Self-Healing Drift Monitoring DAG\n"
+        "1. `run_inference`: Executes `notebooks/03_inference.ipynb`, loading `@champion` from MLflow Model Registry "
+        "(with local `approved_model.pkl` fallback) and running output sanity assertions.\n"
         "2. `release_and_monitor`: Executes `notebooks/04_release_and_monitor.ipynb` to publish predictions "
-        "idempotently and run KS/PSI/JS/Chi2/Prediction drift checks.\n"
+        "(in-place into the discovered/selected monthly `inference_table` or `ml_predictions` in 80/20 mode) "
+        "and log KS/PSI/JS/Chi2/Prediction drift to Postgres and MLflow (`drift_logs/`).\n"
         "3. `evaluate_drift_branch`: Triggers `02_train_model_dag` (`trigger_inference_after=True`) "
         "when drift is detected unless `skip_drift_retrigger=True`."
     ),

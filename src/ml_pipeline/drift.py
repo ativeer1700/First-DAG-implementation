@@ -21,7 +21,13 @@ from ml_pipeline.config import (
     resolve_effective_run_ts,
     resolve_path,
 )
-from ml_pipeline.db import build_sa_table, ensure_output_tables, get_engine
+from ml_pipeline.db import (
+    build_sa_table,
+    ensure_output_tables,
+    get_engine,
+    publish_predictions_in_place,
+)
+from ml_pipeline.mlflow_tracking import log_drift_run
 
 
 def calculate_psi(
@@ -280,11 +286,21 @@ def release_and_monitor(
     current_df = pd.read_parquet(feature_paths.inference_features_file)
     reference_df = pd.read_parquet(model_paths.champion_ref_features_file)
 
+    pointer = read_run_pointer(cfg, profile_name, effective_ts)
     if "prediction_source" in staged_df.columns and len(staged_df) > 0:
         prediction_source = str(staged_df["prediction_source"].iloc[0])
     else:
-        pointer = read_run_pointer(cfg, profile_name, effective_ts)
-        prediction_source = str(pointer.get("prediction_source") or "historical_fallback")
+        prediction_source = str(pointer.get("prediction_source") or "split_80_20")
+
+    predictions_table = tables_cfg["predictions_table"]
+    prediction_target_table = str(pointer.get("prediction_target_table") or predictions_table)
+    if prediction_source == "split_80_20":
+        prediction_target_table = predictions_table
+    champion_model_version = (
+        str(staged_df["model_version"].iloc[0])
+        if "model_version" in staged_df.columns and len(staged_df) > 0
+        else "unknown"
+    )
     inference_rows = int(len(staged_df))
 
     numeric_features = list(prep_cfg.get("numeric_features") or [])
@@ -351,17 +367,35 @@ def release_and_monitor(
         schema = None if engine.dialect.name == "sqlite" else profile_cfg.get("schema")
         ensure_output_tables(engine, profile_cfg)
 
-        predictions_table = tables_cfg["predictions_table"]
         monitoring_table = tables_cfg["monitoring_table"]
 
-        _publish_predictions_idempotently(
-            engine,
-            schema,
-            predictions_table,
-            staged_df,
-            profile_name,
-            stage_paths.run_ts,
-        )
+        if prediction_source == "inference_table":
+            publish_predictions_in_place(
+                engine=engine,
+                schema=schema,
+                target_table=prediction_target_table,
+                id_col=prep_cfg["id_column"],
+                staged_df=staged_df,
+            )
+        elif prediction_source == "null_target":
+            publish_predictions_in_place(
+                engine=engine,
+                schema=schema,
+                target_table=prediction_target_table,
+                id_col=prep_cfg["id_column"],
+                staged_df=staged_df,
+                target_col=prep_cfg.get("target_column"),
+                only_missing_target=True,
+            )
+        else:
+            _publish_predictions_idempotently(
+                engine,
+                schema,
+                predictions_table,
+                staged_df,
+                profile_name,
+                stage_paths.run_ts,
+            )
 
         log_row = pd.DataFrame(
             [
@@ -395,12 +429,14 @@ def release_and_monitor(
     finally:
         engine.dispose()
 
-    drift_report = {
+    drift_report: dict[str, Any] = {
         "profile": profile_name,
         "db_target": target_label,
         "run_ts": stage_paths.run_ts,
         "checked_at": checked_at,
         "prediction_source": prediction_source,
+        "prediction_target_table": prediction_target_table,
+        "champion_model_version": champion_model_version,
         "inference_rows": inference_rows,
         "max_ks_stat": round(float(max_ks_stat), 6),
         "max_psi": round(float(max_psi), 6),
@@ -419,6 +455,17 @@ def release_and_monitor(
         "prediction_drift": prediction_drift,
     }
 
+    mlflow_drift = log_drift_run(
+        cfg=cfg,
+        profile_name=profile_name,
+        run_ts=stage_paths.run_ts,
+        parent_run_ts=effective_ts,
+        drift_report=drift_report,
+        champion_model_version=champion_model_version,
+    )
+    if mlflow_drift:
+        drift_report.update(mlflow_drift)
+
     report_file = (
         resolve_path(drift_report_path) if drift_report_path else stage_paths.drift_report_file
     )
@@ -427,7 +474,8 @@ def release_and_monitor(
 
     print(
         f"[04_release_and_monitor] profile={profile_name} | source={prediction_source} | "
-        f"published={len(staged_df)} | drift_detected={drift_detected} | max_ks={max_ks_stat:.4f} | "
+        f"target_table={prediction_target_table} | published={len(staged_df)} | "
+        f"drift_detected={drift_detected} | max_ks={max_ks_stat:.4f} | "
         f"max_psi={max_psi:.4f} | max_js={max_js_distance:.4f} | "
         f"pred_drift={prediction_drift_detected}"
     )

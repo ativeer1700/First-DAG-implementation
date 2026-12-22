@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
+import pickle
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import joblib
 import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
@@ -25,6 +25,7 @@ from ml_pipeline.config import (
     resolve_effective_run_ts,
     resolve_path,
 )
+from ml_pipeline.mlflow_tracking import load_champion_model, log_and_register_training_run
 
 
 def _compute_metrics(model: Pipeline, X_test: pd.DataFrame, y_test: pd.Series) -> dict[str, float]:
@@ -38,18 +39,20 @@ def _compute_metrics(model: Pipeline, X_test: pd.DataFrame, y_test: pd.Series) -
 
 
 def _evaluate_existing_champion(
+    cfg: dict[str, Any],
+    profile_name: str,
     champion_model_file: Path,
     X_test: pd.DataFrame,
     y_test: pd.Series,
-) -> dict[str, float] | None:
-    if not champion_model_file.exists():
-        return None
+) -> tuple[dict[str, float] | None, dict[str, Any] | None]:
     try:
-        champion_model = joblib.load(champion_model_file)
-        return _compute_metrics(champion_model, X_test, y_test)
+        champion_model, champion_info = load_champion_model(cfg, profile_name, champion_model_file)
+        return _compute_metrics(champion_model, X_test, y_test), champion_info
+    except FileNotFoundError:
+        return None, None
     except Exception as exc:
         print(f"WARNING: Could not evaluate existing champion ({exc}); skipping comparison.")
-        return None
+        return None, None
 
 
 def _promote_version_to_champion(
@@ -137,10 +140,10 @@ def run_training_and_gate(
     challenger_score = float(metrics[gate_metric])
     passed_gate = bool(challenger_score >= min_gate_score)
 
-    champion_metrics = _evaluate_existing_champion(
-        model_paths.champion_model_file, X_test, y_test
+    champion_metrics, prior_champion_info = _evaluate_existing_champion(
+        cfg, profile_name, model_paths.champion_model_file, X_test, y_test
     )
-    champion_exists = model_paths.champion_model_file.exists()
+    champion_exists = champion_metrics is not None or model_paths.champion_model_file.exists()
 
     if champion_metrics is None:
         beats_or_matches_champion = True
@@ -157,7 +160,8 @@ def run_training_and_gate(
     assert model_paths.version_metadata_file is not None
 
     model_paths.version_dir.mkdir(parents=True, exist_ok=True)
-    joblib.dump(pipeline, model_paths.version_model_file)
+    with model_paths.version_model_file.open("wb") as fh:
+        pickle.dump(pipeline, fh, protocol=pickle.HIGHEST_PROTOCOL)
     X_train.to_parquet(model_paths.version_ref_features_file, index=False)
 
     # Use held-out test probabilities rounded identically to inference so prediction baseline
@@ -168,13 +172,17 @@ def run_training_and_gate(
     )
 
     trained_at = datetime.now(timezone.utc).isoformat()
-    metadata = {
+    metadata: dict[str, Any] = {
         "profile": profile_name,
         "run_ts": run_paths.run_ts if effective_ts != run_ts else str(run_ts),
         "model_version": str(run_ts),
+        "model_format": "pickle",
+        "model_file": str(model_paths.version_model_file),
         "trained_at": trained_at,
         "metrics": metrics,
         "champion_metrics": champion_metrics,
+        "prior_champion_source": (prior_champion_info or {}).get("model_source"),
+        "prior_champion_mlflow_version": (prior_champion_info or {}).get("mlflow_model_version"),
         "gate_metric": gate_metric,
         "min_gate_score": min_gate_score,
         "champion_regression_tolerance": tolerance,
@@ -190,7 +198,38 @@ def run_training_and_gate(
     }
     model_paths.version_metadata_file.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
+    mlflow_info = log_and_register_training_run(
+        cfg=cfg,
+        profile_name=profile_name,
+        run_ts=str(run_ts),
+        parent_run_ts=effective_ts,
+        pipeline=pipeline,
+        X_train_sample=X_train.head(5),
+        y_pred_sample=pipeline.predict(X_train.head(5)),
+        metrics=metrics,
+        champion_metrics=champion_metrics,
+        gate_metric=gate_metric,
+        min_gate_score=min_gate_score,
+        tolerance=tolerance,
+        passed_gate=passed_gate,
+        beats_or_matches_champion=beats_or_matches_champion,
+        promoted=promoted,
+        model_params=model_cfg,
+        version_model_file=model_paths.version_model_file,
+        version_ref_features_file=model_paths.version_ref_features_file,
+        version_ref_predictions_file=model_paths.version_ref_predictions_file,
+        version_metadata_file=model_paths.version_metadata_file,
+        champion_model_file=model_paths.champion_model_file,
+        train_rows=int(len(X_train)),
+        test_rows=int(len(X_test)),
+    )
+    if mlflow_info:
+        metadata.update(mlflow_info)
+        model_paths.version_metadata_file.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+
     if promoted:
+        metadata["model_file"] = str(model_paths.champion_model_file)
+        model_paths.version_metadata_file.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
         _promote_version_to_champion(
             [
                 model_paths.version_model_file,
@@ -201,7 +240,8 @@ def run_training_and_gate(
             model_paths.champion_dir,
         )
         print(
-            f"[02_train_model] profile={profile_name} | PROMOTED version={run_ts} | "
+            f"[02_train_model] profile={profile_name} | PROMOTED version={run_ts} "
+            f"(mlflow={metadata.get('mlflow_model_version', 'local')}) | "
             f"{gate_metric}={challenger_score:.4f} | metrics={metrics}"
         )
     else:
@@ -218,6 +258,9 @@ def run_training_and_gate(
     gate_report = {
         "profile": profile_name,
         "model_version": str(run_ts),
+        "model_file": str(
+            model_paths.champion_model_file if promoted else model_paths.version_model_file
+        ),
         "passed_gate": passed_gate,
         "beats_or_matches_champion": beats_or_matches_champion,
         "promoted": promoted,
@@ -226,6 +269,7 @@ def run_training_and_gate(
         "min_gate_score": min_gate_score,
         "metrics": metrics,
         "champion_metrics": champion_metrics,
+        **(mlflow_info or {}),
     }
     gate_file.write_text(json.dumps(gate_report, indent=2), encoding="utf-8")
     return gate_report

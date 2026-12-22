@@ -30,6 +30,7 @@ from ml_pipeline.retention import cleanup_old_artifacts  # noqa: E402
 SAFE_RUN_ID = "{{ run_id | replace(':', '_') | replace('+', '_') | replace('.', '_') }}"
 CONFIG_PATH_EXPR = "{{ params.config_path }}"
 DB_PROFILE_EXPR = "{{ params.db_profile or '' }}"
+INFERENCE_TABLE_EXPR = "{{ params.inference_table or '' }}"
 
 DEFAULT_ARGS = {
     "owner": "mlops",
@@ -42,15 +43,14 @@ DEFAULT_ARGS = {
     dag_id="00_full_pipeline_dag",
     description="One-click end-to-end CT pipeline: DB bootstrap, features, inference, drift monitor & auto-retrain.",
     doc_md=(
-        "### Unified One-Click Continuous Training & Drift Pipeline\n"
+        "### Unified One-Click Continuous Training & Drift Pipeline (with MLflow)\n"
         "Reads `database.active` from `config/config.yaml` and runs the full ML lifecycle in one DAG Run:\n"
-        "1. `preflight_and_bootstrap`: Connects to active DB, verifies the raw source table (and any configured `inference_table`) exist and are populated (fails safely if missing or empty; never seeds synthetic data), inspects historical vs. unlabeled rows, and ensures output/monitoring tables exist.\n"
-        "2. `stage_1_features`: Executes `notebooks/01_features.ipynb` to produce separated `train_features.parquet` (labeled historical) and `inference_features.parquet` (unlabeled new rows or historical with target removed).\n"
-        "3. `check_champion_exists`: If no champion exists (or `force_retrain=True`), runs initial training (`stage_2_initial_train`) strictly on `train_features.parquet`; "
-        "otherwise skips redundant retraining and proceeds straight to scoring & drift monitoring.\n"
-        "4. `stage_3_inference`: Executes `notebooks/03_inference.ipynb` on `inference_features.parquet` with the active champion.\n"
-        "5. `stage_4_release_and_monitor`: Executes `notebooks/04_release_and_monitor.ipynb` (idempotent DB release with `prediction_source` provenance + KS/PSI/JS/Chi2/Prediction drift between historical training baseline and new prediction data).\n"
-        "6. `stage_5_drift_retrain`: On drift, retrains challenger strictly on historical `train_features.parquet`, validates against champion, and redeploys if promoted.\n"
+        "1. `preflight_and_bootstrap`: Connects to active DB, verifies the raw source table, auto-discovers any unlabeled monthly input table with empty attrition slots (or respects `params.inference_table`), and falls back to a clean 80/20 holdout split (`split_80_20`) when all data is historical.\n"
+        "2. `stage_1_features`: Executes `notebooks/01_features.ipynb`, writes `train_features.parquet` and `inference_features.parquet`, and logs Stage 1 under a shared parent MLflow run.\n"
+        "3. `check_champion_exists`: If no `.pkl` champion exists (or `force_retrain=True`), runs `stage_2_initial_train`, evaluates challenger vs. champion, saves `approved_model.pkl`, and registers `@champion` / `@challenger` in MLflow Model Registry.\n"
+        "4. `stage_3_inference`: Loads `@champion` from MLflow Registry (with local `.pkl` fallback) and scores `inference_features.parquet`.\n"
+        "5. `stage_4_release_and_monitor`: Writes predictions **in-place** into the monthly `inference_table` (or to `ml_predictions` in `split_80_20` mode) and logs KS/PSI/JS/Chi2/Prediction drift to both Postgres and MLflow (`drift_logs/`).\n"
+        "6. `stage_5_drift_retrain`: On drift, retrains challenger strictly on historical `train_features.parquet`, compares against `@champion` in MLflow, and redeploys if promoted.\n"
         "7. `cleanup_artifacts`: Prunes stale run folders and output notebooks."
     ),
     schedule="@daily",
@@ -70,6 +70,11 @@ DEFAULT_ARGS = {
             type="string",
             description="Optional DB profile override; leave blank to use database.active in config.yaml.",
         ),
+        "inference_table": Param(
+            "",
+            type="string",
+            description="Optional monthly/unlabeled input table name in the active DB; leave blank to auto-discover or use 80/20 split.",
+        ),
         "force_retrain": Param(
             False,
             type="boolean",
@@ -85,8 +90,13 @@ def full_pipeline_dag() -> None:
         params = ctx.get("params") or {}
         config_path = str(params.get("config_path") or "/opt/airflow/config/config.yaml")
         db_profile = str(params.get("db_profile") or "").strip() or None
+        inference_table = str(params.get("inference_table") or "").strip() or None
         try:
-            summary = bootstrap_and_preflight(config_path=config_path, db_profile=db_profile)
+            summary = bootstrap_and_preflight(
+                config_path=config_path,
+                db_profile=db_profile,
+                inference_table=inference_table,
+            )
         except SourceTableError as exc:
             raise AirflowFailException(str(exc)) from exc
         print(f"Preflight summary: {json.dumps(summary, indent=2)}")
@@ -103,6 +113,7 @@ def full_pipeline_dag() -> None:
                 "config_path": CONFIG_PATH_EXPR,
                 "run_ts": SAFE_RUN_ID,
                 "db_profile": DB_PROFILE_EXPR,
+                "inference_table": INFERENCE_TABLE_EXPR,
             },
         )
 

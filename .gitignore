@@ -8,6 +8,8 @@ wheels/
 
 # Virtual environments & environment secrets
 .venv/
+.venv-mlflow/
+.mlflow_store/
 .env
 
 # Airflow & ML pipeline runtime artifacts

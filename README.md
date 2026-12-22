@@ -1,33 +1,34 @@
-# Multi-Database Continuous ML Pipeline on Apache Airflow
+# Multi-Database Continuous ML Pipeline on Apache Airflow + MLflow
 
-Production-ready Apache Airflow + Papermill + PostgreSQL ML pipeline supporting multi-database profiles, automated historical vs. new prediction routing, quality & challenger-champion gates, idempotent releases, and multi-modal statistical drift detection (KS, PSI, Jensen–Shannon, Chi-Square, unseen categories, and prediction drift).
+Production-ready Apache Airflow + Papermill + PostgreSQL + MLflow pipeline supporting multi-database profiles, automated historical vs. monthly empty-slot table discovery, in-place monthly predictions, pickle (`.pkl`) model governance (`@champion` / `@challenger`), and multi-modal statistical drift detection (KS, PSI, Jensen–Shannon, Chi-Square, unseen categories, and prediction drift).
 
 ## Key Capabilities
 
-- **Real-Company Data Separation (`src/ml_pipeline/db.py`, `src/ml_pipeline/features.py`):**
-  - Automatically routes historical labeled training data (`train_features.parquet`) vs. new unlabeled prediction data (`inference_features.parquet`) via a 3-tier strategy:
-    1. Dedicated `tables.inference_table` (when configured in `config/config.yaml` and populated),
-    2. Single-table `NULL`/blank `target_column` split inside `tables.raw_table`, or
-    3. `historical_fallback` (explicitly removing the target column from historical data when no unlabeled rows are present).
-  - Fails fast with `SourceTableError` when the target database or required tables are missing or empty—never seeds or fabricates synthetic data.
-- **Database-Agnostic Core (`src/ml_pipeline/`):** Reusable SQLAlchemy Core modules supporting PostgreSQL and SQLite across profiles (`mfg_postgres`, `ibm_hr_postgres`).
-- **Automated Model Governance (`src/ml_pipeline/train.py`):** Stratified training, configurable quality metric gates (`f1_score` / `roc_auc`), challenger-vs-champion regression checks, and atomic promotion.
-- **Multi-Modal Drift & Self-Healing Retraining (`src/ml_pipeline/drift.py`, `dags/00_full_pipeline_dag.py`):** Compares historical training baselines against incoming inference batches and triggers retraining strictly on historical labeled rows when drift occurs.
+- **External MLflow Integration (`src/ml_pipeline/mlflow_tracking.py`, `scripts/start_mlflow.sh`):**
+  - Connects Dockerized Airflow (`mlflow-skinny`) cleanly to an external host MLflow server (`http://localhost:5001` on host / `http://host.docker.internal:5001` in containers, avoiding macOS port `5000`).
+  - Nested parent-child runs per Airflow execution (`01_features` -> `02_train_champion_challenger` -> `03_inference` -> `04_drift_monitoring`).
+  - Model Registry aliases (`@champion`, `@challenger`, `@previous_champion`) per database profile (`attrition_mfg_postgres`, `attrition_ibm_hr_postgres`), side-by-side champion vs. challenger comparison tables, raw `approved_model.pkl` artifacts, and per-feature drift logs (`drift_logs/`).
+- **Pickle Model Storage (`src/ml_pipeline/train.py`, `src/ml_pipeline/inference.py`):**
+  - Saves versioned and champion models as standard Python `.pkl` files (`approved_model.pkl`), registered in MLflow with `SERIALIZATION_FORMAT_PICKLE`.
+  - Stage 3 loads `@champion` directly from MLflow Model Registry (with local `approved_model.pkl` fallback).
+- **Auto-Discovered Monthly Tables, In-Place Predictions & 80/20 Split (`src/ml_pipeline/db.py`, `src/ml_pipeline/features.py`, `src/ml_pipeline/drift.py`):**
+  - Automatically identifies historical labeled tables vs. monthly tables with empty attrition slots (or uses `params.inference_table` override), writing predictions **in-place** into the target monthly table.
+  - Falls back to a deterministic stratified **80/20 split** (`split_80_20`) when all rows are historical labeled data (80% training, 20% target-stripped inference written to `ml_predictions`), keeping `raw_table` untouched.
 
-See [docs/DEPLOYMENT_ARCHITECTURE.md](docs/DEPLOYMENT_ARCHITECTURE.md) for the complete deployment plan, routing rules, and operational guide.
+See [docs/DEPLOYMENT_ARCHITECTURE.md](docs/DEPLOYMENT_ARCHITECTURE.md) for the complete production deployment architecture, rollback guide, and routing rules.
 
-## Quick Verification
+## Quick Start & Verification
 
-Run the unit and integration test suite:
-
-```bash
-.venv/bin/python -m unittest -v tests/test_pipeline.py
-```
-
-Manual CSV ingestion (no auto-seeding):
-
-```bash
-python scripts/load_data_to_postgres.py --profile mfg_postgres
-# Or with a dedicated unlabeled inference CSV when tables.inference_table is configured:
-python scripts/load_data_to_postgres.py --profile mfg_postgres --inference-csv path/to/new_employees.csv
-```
+1. Start the external MLflow server on port `5001`:
+   ```bash
+   ./scripts/start_mlflow.sh start
+   ```
+   Open MLflow UI at `http://localhost:5001`.
+2. Run the unit and integration test suite:
+   ```bash
+   .venv/bin/python -m unittest -v tests/test_pipeline.py
+   ```
+3. Optional: materialize a 20% unlabeled monthly test table in PostgreSQL (only when ready to test monthly in-place writes):
+   ```bash
+   .venv/bin/python scripts/prepare_monthly_split.py --profile mfg_postgres --inference-table march_2026
+   ```

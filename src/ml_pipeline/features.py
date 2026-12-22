@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
+from sklearn.model_selection import train_test_split
 from sqlalchemy import column, select
 
 from ml_pipeline.config import (
@@ -21,6 +22,7 @@ from ml_pipeline.db import (
     target_present_expr,
     validate_identifier,
 )
+from ml_pipeline.mlflow_tracking import log_features_run
 
 
 def _required_source_columns(
@@ -173,6 +175,7 @@ def run_feature_engineering(
     config_path: str | Path = "/opt/airflow/config/config.yaml",
     run_ts: str = "manual",
     db_profile: str | None = None,
+    inference_table: str | None = None,
 ) -> dict[str, Any]:
     """Extract historical training rows and new prediction rows, validate quality, and stage Parquet."""
     cfg, profile_name, profile_cfg = load_config(config_path, db_profile=db_profile)
@@ -187,6 +190,8 @@ def run_feature_engineering(
     snap_col = prep_cfg.get("snapshot_date_column")
     derived_cfg = prep_cfg.get("derived_features") or []
     derived_names = {d["name"] for d in derived_cfg}
+    split_test_size = float(prep_cfg.get("split_test_size", 0.20))
+    split_random_state = int(prep_cfg.get("split_random_state", 42))
 
     numeric_features: list[str] = list(prep_cfg.get("numeric_features") or [])
     categorical_features: list[str] = list(prep_cfg.get("categorical_features") or [])
@@ -200,13 +205,21 @@ def run_feature_engineering(
     try:
         from sqlalchemy import inspect as sa_inspect
 
-        split_info = inspect_source_data_split(engine, profile_cfg, target_label=target_label)
+        split_info = inspect_source_data_split(
+            engine,
+            profile_cfg,
+            target_label=target_label,
+            inference_table_override=inference_table,
+        )
         prediction_source = split_info["prediction_source"]
+        prediction_target_table = split_info["prediction_target_table"]
+        historical_tables: list[str] = list(split_info.get("historical_tables") or [])
         schema = None if engine.dialect.name == "sqlite" else profile_cfg.get("schema")
         raw_table = split_info["raw_table"]
         sa_raw = build_sa_table(raw_table, schema=schema)
+        inspector = sa_inspect(engine)
 
-        raw_cols = {c["name"] for c in sa_inspect(engine).get_columns(raw_table, schema=schema)}
+        raw_cols = {c["name"] for c in inspector.get_columns(raw_table, schema=schema)}
         train_source_cols = _required_source_columns(prep_cfg, include_target=True)
         missing_in_raw = [c for c in train_source_cols if c not in raw_cols]
         if missing_in_raw:
@@ -214,13 +227,31 @@ def run_feature_engineering(
                 f"Data quality gate failed: missing required columns in '{raw_table}': {missing_in_raw}."
             )
 
-        train_stmt = (
-            select(*(column(c) for c in train_source_cols))
-            .select_from(sa_raw)
-            .where(target_present_expr(target_col))
-        )
-        with engine.connect() as conn:
-            train_raw_df = pd.read_sql(train_stmt, conn)
+        hist_frames: list[pd.DataFrame] = []
+        for hist_tbl in historical_tables or [raw_table]:
+            tbl_cols = {c["name"] for c in inspector.get_columns(hist_tbl, schema=schema)}
+            if target_col not in tbl_cols:
+                continue
+            tbl_select_cols = _required_source_columns(
+                prep_cfg, include_target=True, available_cols=tbl_cols
+            )
+            sa_hist = build_sa_table(hist_tbl, schema=schema)
+            hist_stmt = (
+                select(*(column(c) for c in tbl_select_cols))
+                .select_from(sa_hist)
+                .where(target_present_expr(target_col))
+            )
+            with engine.connect() as conn:
+                tbl_df = pd.read_sql(hist_stmt, conn)
+            if len(tbl_df) > 0:
+                tbl_df = _deduplicate_snapshots(tbl_df, id_col, snap_col, hist_tbl)
+                hist_frames.append(tbl_df)
+
+        if hist_frames:
+            train_raw_df = pd.concat(hist_frames, ignore_index=True)
+            train_raw_df = train_raw_df.drop_duplicates(subset=[id_col], keep="last").copy()
+        else:
+            train_raw_df = pd.DataFrame(columns=train_source_cols)
 
         inf_raw_df: pd.DataFrame | None = None
         inf_source_name = raw_table
@@ -229,9 +260,7 @@ def run_feature_engineering(
             assert inf_table is not None
             inf_source_name = inf_table
             sa_inf = build_sa_table(inf_table, schema=schema)
-            inf_avail_cols = {
-                c["name"] for c in sa_inspect(engine).get_columns(inf_table, schema=schema)
-            }
+            inf_avail_cols = {c["name"] for c in inspector.get_columns(inf_table, schema=schema)}
             inf_source_cols = _required_source_columns(
                 prep_cfg, include_target=False, available_cols=inf_avail_cols
             )
@@ -241,8 +270,23 @@ def run_feature_engineering(
                     f"Data quality gate failed: missing required columns in '{inf_table}': {missing_in_inf}."
                 )
             inf_stmt = select(*(column(c) for c in inf_source_cols)).select_from(sa_inf)
-            with engine.connect() as conn:
-                inf_raw_df = pd.read_sql(inf_stmt, conn)
+            if target_col in inf_avail_cols:
+                # If an inference table contains both labeled and unlabeled rows, score only unlabeled ones.
+                with engine.connect() as conn:
+                    all_inf_df = pd.read_sql(
+                        select(*(column(c) for c in inf_source_cols), column(target_col)).select_from(sa_inf),
+                        conn,
+                    )
+                unlabeled_mask = all_inf_df[target_col].isna() | (
+                    all_inf_df[target_col].astype(str).str.strip() == ""
+                )
+                if unlabeled_mask.any():
+                    inf_raw_df = all_inf_df.loc[unlabeled_mask, inf_source_cols].copy()
+                else:
+                    inf_raw_df = all_inf_df[inf_source_cols].copy()
+            else:
+                with engine.connect() as conn:
+                    inf_raw_df = pd.read_sql(inf_stmt, conn)
         elif prediction_source == "null_target":
             inf_source_cols = _required_source_columns(prep_cfg, include_target=False)
             inf_stmt = (
@@ -257,8 +301,9 @@ def run_feature_engineering(
 
     print(
         f"[01_features] profile={profile_name} | db={target_label} | "
-        f"prediction_source={prediction_source} | train_raw_shape={train_raw_df.shape} | "
-        f"inf_raw_shape={inf_raw_df.shape if inf_raw_df is not None else 'fallback'} | "
+        f"prediction_source={prediction_source} | target_table={prediction_target_table} | "
+        f"historical_tables={historical_tables} | train_raw_shape={train_raw_df.shape} | "
+        f"inf_raw_shape={inf_raw_df.shape if inf_raw_df is not None else 'split_80_20'} | "
         f"run_ts={run_paths.run_ts}"
     )
 
@@ -269,7 +314,7 @@ def run_feature_engineering(
     active_rows = 0
 
     if len(train_raw_df) > 0:
-        train_working = _deduplicate_snapshots(train_raw_df, id_col, snap_col, raw_table)
+        train_working = train_raw_df.copy()
         _validate_raw_quality(
             train_working,
             prep_cfg,
@@ -296,12 +341,7 @@ def run_feature_engineering(
         train_working["is_active"] = train_working["target"] == 0
 
         train_final_df = train_working[[*feature_cols, "target", "is_active"]].copy()
-        train_final_df.to_parquet(run_paths.train_features_file, index=False)
-        class_counts = {
-            str(k): int(v) for k, v in train_final_df["target"].value_counts().sort_index().items()
-        }
-        active_rows = int(train_final_df["is_active"].sum())
-    elif prediction_source == "historical_fallback":
+    elif prediction_source == "split_80_20":
         raise ValueError(
             f"Data quality gate failed: '{raw_table}' has 0 labeled historical rows and 0 unlabeled rows."
         )
@@ -328,34 +368,42 @@ def run_feature_engineering(
         inf_final_df = inf_working[[*feature_cols, "is_active"]].copy()
     else:
         assert train_final_df is not None
-        # Fallback: score historical rows after removing the target/predicted column.
-        inf_final_df = train_final_df.drop(columns=["target"]).copy()
+        # Hold out 80% for historical training and strip labels from the remaining 20% for inference.
+        stratify_col = (
+            train_final_df["target"]
+            if train_final_df["target"].nunique() >= 2
+            and int(train_final_df["target"].value_counts().min()) >= 2
+            and len(train_final_df) >= 10
+            else None
+        )
+        train_split_df, inf_holdout_df = train_test_split(
+            train_final_df,
+            test_size=split_test_size,
+            random_state=split_random_state,
+            stratify=stratify_col,
+        )
+        train_final_df = train_split_df.reset_index(drop=True)
+        inf_final_df = inf_holdout_df.drop(columns=["target"]).copy().reset_index(drop=True)
+        inf_final_df["is_active"] = True
+
+    if train_final_df is not None:
+        train_final_df.to_parquet(run_paths.train_features_file, index=False)
+        class_counts = {
+            str(k): int(v) for k, v in train_final_df["target"].value_counts().sort_index().items()
+        }
+        active_rows = int(train_final_df["is_active"].sum())
 
     inf_final_df.to_parquet(run_paths.inference_features_file, index=False)
     train_rows = int(len(train_final_df)) if train_final_df is not None else 0
     inference_rows = int(len(inf_final_df))
 
-    write_latest_run_pointer(
-        cfg,
-        profile_name,
-        run_paths.run_ts,
-        extra={
-            "prediction_source": prediction_source,
-            "train_rows": train_rows,
-            "inference_rows": inference_rows,
-        },
-    )
-
-    print(
-        f"Saved train_features={train_rows} rows ({run_paths.train_features_file}) | "
-        f"inference_features={inference_rows} rows ({run_paths.inference_features_file}) | "
-        f"prediction_source={prediction_source} | class_counts={class_counts}"
-    )
-    return {
+    summary: dict[str, Any] = {
         "profile": profile_name,
         "db_target": target_label,
         "run_ts": run_paths.run_ts,
         "prediction_source": prediction_source,
+        "prediction_target_table": prediction_target_table,
+        "historical_tables": historical_tables,
         "train_features_file": str(run_paths.train_features_file),
         "inference_features_file": str(run_paths.inference_features_file),
         "features_file": str(run_paths.train_features_file),
@@ -365,3 +413,34 @@ def run_feature_engineering(
         "active_rows": active_rows if train_rows > 0 else inference_rows,
         "class_counts": class_counts,
     }
+
+    mlflow_info = log_features_run(
+        cfg=cfg,
+        profile_name=profile_name,
+        run_ts=run_paths.run_ts,
+        summary=summary,
+    )
+    if mlflow_info:
+        summary.update(mlflow_info)
+
+    write_latest_run_pointer(
+        cfg,
+        profile_name,
+        run_paths.run_ts,
+        extra={
+            "prediction_source": prediction_source,
+            "prediction_target_table": prediction_target_table,
+            "historical_tables": historical_tables,
+            "train_rows": train_rows,
+            "inference_rows": inference_rows,
+            **(mlflow_info or {}),
+        },
+    )
+
+    print(
+        f"Saved train_features={train_rows} rows ({run_paths.train_features_file}) | "
+        f"inference_features={inference_rows} rows ({run_paths.inference_features_file}) | "
+        f"prediction_source={prediction_source} | target_table={prediction_target_table} | "
+        f"class_counts={class_counts}"
+    )
+    return summary

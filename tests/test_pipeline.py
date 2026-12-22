@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import pickle
 import sys
 import tempfile
 import unittest
@@ -139,8 +140,8 @@ class PipelineTests(unittest.TestCase):
             tmp_dir = Path(tmp)
             db_a = tmp_dir / "db_a.sqlite"
             db_b = tmp_dir / "db_b.sqlite"
-            _populate_raw_table(db_a, _make_synthetic_df(n_rows=180, shift=0.0))
-            _populate_raw_table(db_b, _make_synthetic_df(n_rows=180, shift=2.0))
+            _populate_raw_table(db_a, _make_synthetic_df(n_rows=500, shift=0.0))
+            _populate_raw_table(db_b, _make_synthetic_df(n_rows=500, shift=2.0))
 
             cfg_file = tmp_dir / "config.yaml"
 
@@ -203,14 +204,15 @@ class PipelineTests(unittest.TestCase):
             }
             cfg_file.write_text(yaml.safe_dump(cfg_data), encoding="utf-8")
 
-            # Run profile_a end-to-end (all labeled -> historical_fallback strips target column for inference)
+            # Run profile_a end-to-end (all labeled -> split_80_20 splits 80% train / 20% target-stripped inference)
             pre = bootstrap_and_preflight(cfg_file)
-            self.assertEqual(pre["raw_rows"], 180)
-            self.assertEqual(pre["prediction_source"], "historical_fallback")
+            self.assertEqual(pre["raw_rows"], 500)
+            self.assertEqual(pre["prediction_source"], "split_80_20")
 
             feat = run_feature_engineering(cfg_file, run_ts="run_1")
-            self.assertEqual(feat["rows"], 180)
-            self.assertEqual(feat["prediction_source"], "historical_fallback")
+            self.assertEqual(feat["train_rows"], 400)
+            self.assertEqual(feat["inference_rows"], 100)
+            self.assertEqual(feat["prediction_source"], "split_80_20")
             inf_df = pd.read_parquet(feat["inference_features_file"])
             self.assertNotIn("target", inf_df.columns)
 
@@ -219,14 +221,14 @@ class PipelineTests(unittest.TestCase):
             self.assertTrue(gate["promoted"])
 
             inf = run_batch_inference(cfg_file, run_ts="run_1")
-            self.assertEqual(inf["rows"], 180)
-            self.assertEqual(inf["prediction_source"], "historical_fallback")
+            self.assertEqual(inf["rows"], 100)
+            self.assertEqual(inf["prediction_source"], "split_80_20")
 
             drift_res = release_and_monitor(cfg_file, run_ts="run_1")
             self.assertFalse(drift_res["drift_detected"])
-            self.assertEqual(drift_res["prediction_source"], "historical_fallback")
+            self.assertEqual(drift_res["prediction_source"], "split_80_20")
 
-            # Retry same run_ts: predictions must remain idempotent (180 rows, not 360)
+            # Retry same run_ts: predictions must remain idempotent (100 rows, not 200)
             release_and_monitor(cfg_file, run_ts="run_1")
             _, _, prof_a_cfg = load_config(cfg_file)
             eng_a, _ = get_engine(prof_a_cfg)
@@ -234,10 +236,10 @@ class PipelineTests(unittest.TestCase):
                 pred_cnt = conn.execute(text("SELECT COUNT(*) FROM ml_predictions")).scalar_one()
                 mon_cnt = conn.execute(text("SELECT COUNT(*) FROM drift_monitoring_logs")).scalar_one()
             eng_a.dispose()
-            self.assertEqual(pred_cnt, 180)
+            self.assertEqual(pred_cnt, 100)
             self.assertEqual(mon_cnt, 2)
 
-            # Switch active profile in config.yaml -> profile_b uses isolated DB and model store
+            # Switch active profile in config.yaml -> profile_b uses isolated DB and pickle model store
             cfg_data["database"]["active"] = "profile_b"
             cfg_file.write_text(yaml.safe_dump(cfg_data), encoding="utf-8")
             pre_b = bootstrap_and_preflight(cfg_file)
@@ -245,7 +247,11 @@ class PipelineTests(unittest.TestCase):
             run_feature_engineering(cfg_file, run_ts="run_b1")
             gate_b = run_training_and_gate(cfg_file, run_ts="run_b1")
             self.assertTrue(gate_b["promoted"])
-            self.assertTrue((tmp_dir / "models" / "profile_b" / "champion" / "approved_model.joblib").exists())
+            pkl_path = tmp_dir / "models" / "profile_b" / "champion" / "approved_model.pkl"
+            self.assertTrue(pkl_path.exists())
+            with pkl_path.open("rb") as fh:
+                loaded_model = pickle.load(fh)
+            self.assertTrue(hasattr(loaded_model, "predict_proba"))
 
             # Inject shift into db_a and verify drift is detected
             cfg_data["database"]["active"] = "profile_a"
@@ -590,17 +596,24 @@ class PipelineTests(unittest.TestCase):
             _, _, pcfg = load_config(cfg_file)
             eng, _ = get_engine(pcfg)
             with eng.connect() as conn:
-                sources = [
-                    r[0]
-                    for r in conn.execute(text("SELECT DISTINCT prediction_source FROM ml_predictions")).fetchall()
-                ]
                 pred_cnt = conn.execute(text("SELECT COUNT(*) FROM ml_predictions")).scalar_one()
+                in_place_updated = conn.execute(
+                    text("SELECT COUNT(*) FROM raw_hr WHERE predicted_termination IS NOT NULL")
+                ).scalar_one()
+                labeled_untouched = conn.execute(
+                    text(
+                        "SELECT COUNT(*) FROM raw_hr "
+                        "WHERE Attrition IS NOT NULL AND TRIM(Attrition) != '' "
+                        "AND predicted_termination IS NULL"
+                    )
+                ).scalar_one()
                 mon_row = conn.execute(
                     text("SELECT prediction_source, inference_rows FROM drift_monitoring_logs")
                 ).fetchone()
             eng.dispose()
-            self.assertEqual(sources, ["null_target"])
-            self.assertEqual(pred_cnt, 15)
+            self.assertEqual(pred_cnt, 0)
+            self.assertEqual(in_place_updated, 15)
+            self.assertEqual(labeled_untouched, 140)
             self.assertEqual(mon_row[0], "null_target")
             self.assertEqual(mon_row[1], 15)
 
@@ -733,9 +746,22 @@ class PipelineTests(unittest.TestCase):
             drift_res = release_and_monitor(cfg_file, run_ts="corp_1")
             self.assertTrue(drift_res["drift_detected"])
             self.assertEqual(drift_res["prediction_source"], "inference_table")
+            self.assertEqual(drift_res["prediction_target_table"], "current_employees")
             self.assertEqual(drift_res["inference_rows"], 8)
             self.assertIn("age", drift_res["drifted_features"])
             self.assertIn("Department", drift_res["drifted_categories"])
+
+            # Verify predictions were saved IN-PLACE in current_employees and NOT in ml_predictions
+            _, _, corp_cfg = load_config(cfg_file)
+            eng_corp, _ = get_engine(corp_cfg)
+            with eng_corp.connect() as conn:
+                in_place_cnt = conn.execute(
+                    text("SELECT COUNT(*) FROM current_employees WHERE predicted_termination IS NOT NULL")
+                ).scalar_one()
+                ml_pred_cnt = conn.execute(text("SELECT COUNT(*) FROM ml_predictions")).scalar_one()
+            eng_corp.dispose()
+            self.assertEqual(in_place_cnt, 8)
+            self.assertEqual(ml_pred_cnt, 0)
 
     def test_same_employee_labeled_history_and_null_latest_snapshot(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -846,6 +872,268 @@ class PipelineTests(unittest.TestCase):
                 with self.assertRaises(SourceTableError) as ctx:
                     bootstrap_and_preflight(cfg_file)
                 self.assertIn("does not exist", str(ctx.exception).lower())
+
+    def test_schema_auto_discovery_monthly_tables_and_in_place_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db_file = tmp_dir / "monthly.sqlite"
+
+            hist_df = _make_synthetic_df(n_rows=140, shift=0.0)
+            _populate_raw_table(db_file, hist_df, table_name="raw_hr")
+
+            march_df = _make_synthetic_df(n_rows=20, shift=0.0).drop(columns=["Attrition"])
+            march_df["EmployeeNumber"] = np.arange(2001, 2021)
+            _populate_raw_table(db_file, march_df, table_name="march_2026")
+
+            cfg_file = tmp_dir / "config.yaml"
+            cfg_file.write_text(
+                yaml.safe_dump(
+                    {
+                        "database": {
+                            "active": "monthly_db",
+                            "profiles": {
+                                "monthly_db": {
+                                    "dialect": "sqlite",
+                                    "database": str(db_file),
+                                    "tables": {
+                                        "raw_table": "raw_hr",
+                                        "inference_table": None,
+                                        "auto_discover_inference": True,
+                                        "predictions_table": "ml_predictions",
+                                        "monitoring_table": "drift_monitoring_logs",
+                                    },
+                                    "preprocessing": {
+                                        "id_column": "EmployeeNumber",
+                                        "target_column": "Attrition",
+                                        "positive_label": "Yes",
+                                        "negative_label": "No",
+                                        "numeric_features": ["Age", "YearsAtCompany"],
+                                        "categorical_features": ["Department", "OverTime"],
+                                        "min_rows": 50,
+                                        "max_null_ratio": 0.4,
+                                    },
+                                    "model": {
+                                        "n_estimators": 40,
+                                        "max_depth": 6,
+                                        "min_samples_leaf": 2,
+                                        "gate_metric": "f1_score",
+                                        "min_gate_score": 0.65,
+                                        "champion_regression_tolerance": 0.02,
+                                    },
+                                    "drift": {
+                                        "ks_stat_threshold": 0.15,
+                                        "p_value_threshold": 0.05,
+                                        "psi_threshold": 0.25,
+                                        "js_distance_threshold": 0.15,
+                                        "unseen_category_threshold": 0.05,
+                                        "prediction_ks_threshold": 0.15,
+                                        "min_drifted_features_to_retrain": 1,
+                                    },
+                                }
+                            },
+                        },
+                        "paths": {
+                            "runs_dir": str(tmp_dir / "runs"),
+                            "models_dir": str(tmp_dir / "models"),
+                            "outputs_dir": str(tmp_dir / "outputs"),
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            pre = bootstrap_and_preflight(cfg_file)
+            self.assertEqual(pre["prediction_source"], "inference_table")
+            self.assertEqual(pre["prediction_target_table"], "march_2026")
+
+            run_feature_engineering(cfg_file, run_ts="m_run_1")
+            run_training_and_gate(cfg_file, run_ts="m_run_1")
+            run_batch_inference(cfg_file, run_ts="m_run_1")
+            release_and_monitor(cfg_file, run_ts="m_run_1")
+
+            _, _, m_cfg = load_config(cfg_file)
+            eng, _ = get_engine(m_cfg)
+            with eng.connect() as conn:
+                march_preds = conn.execute(
+                    text("SELECT COUNT(*) FROM march_2026 WHERE predicted_termination IS NOT NULL")
+                ).scalar_one()
+                ml_preds = conn.execute(text("SELECT COUNT(*) FROM ml_predictions")).scalar_one()
+            eng.dispose()
+            self.assertEqual(march_preds, 20)
+            self.assertEqual(ml_preds, 0)
+
+            # Adding a new pending month table (april_2026) auto-selects it over already-predicted march_2026
+            april_df = _make_synthetic_df(n_rows=12, shift=15.0, dept_shift=True)
+            april_df["EmployeeNumber"] = np.arange(3001, 3013)
+            april_df["Attrition"] = None
+            _populate_raw_table(db_file, april_df, table_name="april_2026")
+
+            pre_apr = bootstrap_and_preflight(cfg_file)
+            self.assertEqual(pre_apr["prediction_target_table"], "april_2026")
+            run_feature_engineering(cfg_file, run_ts="m_run_2")
+            run_batch_inference(cfg_file, run_ts="m_run_2")
+            drift_apr = release_and_monitor(cfg_file, run_ts="m_run_2")
+            self.assertEqual(drift_apr["prediction_target_table"], "april_2026")
+            self.assertTrue(drift_apr["drift_detected"])
+
+            eng, _ = get_engine(m_cfg)
+            with eng.connect() as conn:
+                april_preds = conn.execute(
+                    text("SELECT COUNT(*) FROM april_2026 WHERE predicted_termination IS NOT NULL")
+                ).scalar_one()
+            eng.dispose()
+            self.assertEqual(april_preds, 12)
+
+    def test_full_mlflow_integration_champion_challenger_pickle_and_drift(self) -> None:
+        from mlflow.tracking import MlflowClient
+
+        from ml_pipeline.mlflow_tracking import load_champion_model
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db_file = tmp_dir / "mlflow_pipe.sqlite"
+            mlflow_db = tmp_dir / "mlflow_store.db"
+            tracking_uri = f"sqlite:///{mlflow_db}"
+            _populate_raw_table(db_file, _make_synthetic_df(n_rows=180, shift=0.0), table_name="raw_hr")
+
+            cfg_file = tmp_dir / "config.yaml"
+            cfg_data = {
+                "database": {
+                    "active": "mlflow_db",
+                    "profiles": {
+                        "mlflow_db": {
+                            "dialect": "sqlite",
+                            "database": str(db_file),
+                            "tables": {
+                                "raw_table": "raw_hr",
+                                "inference_table": None,
+                                "predictions_table": "ml_predictions",
+                                "monitoring_table": "drift_monitoring_logs",
+                            },
+                            "preprocessing": {
+                                "id_column": "EmployeeNumber",
+                                "target_column": "Attrition",
+                                "positive_label": "Yes",
+                                "negative_label": "No",
+                                "numeric_features": ["Age", "YearsAtCompany"],
+                                "categorical_features": ["Department", "OverTime"],
+                                "min_rows": 50,
+                                "max_null_ratio": 0.4,
+                            },
+                            "model": {
+                                "n_estimators": 40,
+                                "max_depth": 6,
+                                "min_samples_leaf": 2,
+                                "gate_metric": "f1_score",
+                                "min_gate_score": 0.65,
+                                "champion_regression_tolerance": 0.02,
+                            },
+                            "drift": {
+                                "ks_stat_threshold": 0.15,
+                                "p_value_threshold": 0.05,
+                                "psi_threshold": 0.25,
+                                "js_distance_threshold": 0.15,
+                                "unseen_category_threshold": 0.05,
+                                "prediction_ks_threshold": 0.15,
+                                "min_drifted_features_to_retrain": 1,
+                            },
+                        }
+                    },
+                },
+                "mlflow": {
+                    "enabled": True,
+                    "tracking_uri": tracking_uri,
+                    "experiment_prefix": "test_mlops",
+                    "model_name_prefix": "test_attrition",
+                    "strict": True,
+                    "request_timeout_sec": 10,
+                },
+                "paths": {
+                    "runs_dir": str(tmp_dir / "runs"),
+                    "models_dir": str(tmp_dir / "models"),
+                    "outputs_dir": str(tmp_dir / "outputs"),
+                },
+            }
+            cfg_file.write_text(yaml.safe_dump(cfg_data), encoding="utf-8")
+
+            # Run 1: Initial training promotes v1 -> @champion & @challenger
+            run_feature_engineering(cfg_file, run_ts="mlf_1")
+            gate1 = run_training_and_gate(cfg_file, run_ts="mlf_1")
+            self.assertTrue(gate1["promoted"])
+            self.assertEqual(gate1["mlflow_model_version"], "v1")
+
+            inf1 = run_batch_inference(cfg_file, run_ts="mlf_1")
+            self.assertEqual(inf1["model_source"], "mlflow_registry")
+            self.assertEqual(inf1["mlflow_model_version"], "v1")
+
+            drift1 = release_and_monitor(cfg_file, run_ts="mlf_1")
+            self.assertIn("mlflow_run_id", drift1)
+
+            client = MlflowClient(tracking_uri=tracking_uri)
+            exp = client.get_experiment_by_name("test_mlops_mlflow_db")
+            self.assertIsNotNone(exp)
+
+            runs = client.search_runs(experiment_ids=[exp.experiment_id])
+            run_names = {r.data.tags.get("mlflow.runName"): r for r in runs}
+            self.assertIn("pipeline__mlf_1", run_names)
+            self.assertIn("01_features__mlf_1", run_names)
+            self.assertIn("02_train_champion_challenger__mlf_1", run_names)
+            self.assertIn("03_inference__mlf_1", run_names)
+            self.assertIn("04_drift_monitoring__mlf_1", run_names)
+            self.assertEqual(run_names["pipeline__mlf_1"].info.status, "FINISHED")
+
+            train_run = run_names["02_train_champion_challenger__mlf_1"]
+            pickle_arts = [a.path for a in client.list_artifacts(train_run.info.run_id, "pickle_model")]
+            self.assertIn("pickle_model/approved_model.pkl", pickle_arts)
+            cc_arts = [a.path for a in client.list_artifacts(train_run.info.run_id, "champion_challenger")]
+            self.assertIn("champion_challenger/champion_vs_challenger_comparison.csv", cc_arts)
+
+            drift_run = run_names["04_drift_monitoring__mlf_1"]
+            drift_arts = [a.path for a in client.list_artifacts(drift_run.info.run_id, "drift_logs")]
+            self.assertIn("drift_logs/drift_status.json", drift_arts)
+            self.assertIn("drift_logs/numeric_feature_drift.csv", drift_arts)
+            self.assertIn("drift/max_ks_stat", drift_run.data.metrics)
+
+            reg_name = "test_attrition_mlflow_db"
+            champ_mv = client.get_model_version_by_alias(reg_name, "champion")
+            self.assertEqual(str(champ_mv.version), "1")
+
+            # Run 2: Corrupted labels produce degraded challenger -> v2 gets @challenger, v1 keeps @champion
+            rng = np.random.default_rng(123)
+            bad_df = _make_synthetic_df(n_rows=180, shift=0.0)
+            bad_df["Attrition"] = rng.choice(["Yes", "No"], size=len(bad_df))
+            _populate_raw_table(db_file, bad_df, table_name="raw_hr")
+            run_feature_engineering(cfg_file, run_ts="mlf_2")
+            gate2 = run_training_and_gate(cfg_file, run_ts="mlf_2")
+            self.assertFalse(gate2["promoted"])
+            self.assertEqual(gate2["mlflow_model_version"], "v2")
+            self.assertEqual(gate2["champion_model_version"], "v1")
+            self.assertEqual(str(client.get_model_version_by_alias(reg_name, "champion").version), "1")
+            self.assertEqual(str(client.get_model_version_by_alias(reg_name, "challenger").version), "2")
+
+            # Verify Stage 2 logged both champion and challenger metrics side-by-side
+            runs2 = client.search_runs(
+                experiment_ids=[exp.experiment_id],
+                filter_string="tags.train_run_ts = 'mlf_2'",
+            )
+            self.assertEqual(len(runs2), 1)
+            self.assertIn("champion_accuracy", runs2[0].data.metrics)
+            self.assertIn("challenger_accuracy", runs2[0].data.metrics)
+            self.assertEqual(runs2[0].data.tags.get("model_role"), "challenger_rejected")
+
+            # Run 3: Unreachable MLflow URI with strict=False falls back cleanly to local approved_model.pkl
+            cfg_data["mlflow"]["tracking_uri"] = "http://127.0.0.1:59999"
+            cfg_data["mlflow"]["strict"] = False
+            cfg_data["mlflow"]["request_timeout_sec"] = 1
+            cfg_file.write_text(yaml.safe_dump(cfg_data), encoding="utf-8")
+            loaded_cfg, _, _ = load_config(cfg_file)
+            fallback_model, fallback_info = load_champion_model(
+                loaded_cfg,
+                "mlflow_db",
+                tmp_dir / "models" / "mlflow_db" / "champion" / "approved_model.pkl",
+            )
+            self.assertEqual(fallback_info["model_source"], "local_pickle_fallback")
+            self.assertTrue(hasattr(fallback_model, "predict"))
 
 
 if __name__ == "__main__":

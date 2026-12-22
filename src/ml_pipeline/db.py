@@ -18,6 +18,7 @@ from sqlalchemy import (
     Table,
     Text,
     and_,
+    bindparam,
     cast,
     column,
     create_engine,
@@ -26,6 +27,7 @@ from sqlalchemy import (
     or_,
     select,
     text,
+    update,
 )
 from sqlalchemy.engine import Engine, URL
 from sqlalchemy.exc import OperationalError
@@ -198,6 +200,117 @@ def get_engine(profile_cfg: dict[str, Any]) -> tuple[Engine, str]:
     return engine, label
 
 
+def _in_place_prediction_columns() -> list[Column]:
+    return [
+        Column("predicted_termination", Integer, nullable=True),
+        Column("termination_probability", Float, nullable=True),
+        Column("model_version", String(256), nullable=True),
+        Column("inference_run_ts", String(256), nullable=True),
+        Column("predicted_at", String(64), nullable=True),
+    ]
+
+
+def _required_discovery_columns(profile_cfg: dict[str, Any]) -> set[str]:
+    prep_cfg = profile_cfg.get("preprocessing") or {}
+    id_col = str(prep_cfg.get("id_column") or "").strip()
+    if not id_col:
+        return set()
+    cols: set[str] = {id_col}
+    derived = prep_cfg.get("derived_features") or []
+    derived_names = {str(item["name"]) for item in derived if "name" in item}
+    for item in derived:
+        if "left" in item:
+            cols.add(str(item["left"]))
+        if "right" in item:
+            cols.add(str(item["right"]))
+    for col in prep_cfg.get("numeric_features") or []:
+        if col not in derived_names:
+            cols.add(str(col))
+    for col in prep_cfg.get("categorical_features") or []:
+        cols.add(str(col))
+    return cols
+
+
+def _ignored_discovery_tables(profile_cfg: dict[str, Any]) -> set[str]:
+    tables_cfg = profile_cfg.get("tables") or {}
+    ignored = {
+        str(tables_cfg.get("predictions_table") or "").strip(),
+        str(tables_cfg.get("monitoring_table") or "").strip(),
+        "alembic_version",
+    }
+    return {name for name in ignored if name}
+
+
+def _coerce_id_value(raw_val: Any, col_type: Any) -> Any:
+    if isinstance(col_type, Integer):
+        return int(float(raw_val))
+    if isinstance(col_type, Float):
+        return float(raw_val)
+    return str(raw_val)
+
+
+def publish_predictions_in_place(
+    engine: Engine,
+    schema: str | None,
+    target_table: str,
+    id_col: str,
+    staged_df: Any,
+    target_col: str | None = None,
+    only_missing_target: bool = False,
+) -> int:
+    """Add prediction columns to target_table if missing and update predictions in-place."""
+    safe_table = validate_identifier(target_table, "target_table")
+    safe_id_col = validate_identifier(id_col, "id_column")
+    pred_cols = _in_place_prediction_columns()
+    _sync_missing_columns(engine, safe_table, schema, pred_cols)
+
+    reflected = Table(safe_table, MetaData(), schema=schema, autoload_with=engine)
+    id_sa_col = reflected.c[safe_id_col]
+    id_col_type = id_sa_col.type
+
+    payload_rows: list[dict[str, Any]] = []
+    for rec in staged_df.to_dict(orient="records"):
+        payload_rows.append(
+            {
+                "b_id": _coerce_id_value(rec["record_id"], id_col_type),
+                "b_pred": int(rec["predicted_termination"]),
+                "b_prob": float(rec["termination_probability"]),
+                "b_ver": str(rec["model_version"]),
+                "b_run": str(rec["inference_run_ts"]),
+                "b_ts": str(rec["predicted_at"]),
+            }
+        )
+
+    if not payload_rows:
+        return 0
+
+    where_clause = id_sa_col == bindparam("b_id")
+    if only_missing_target and target_col and target_col in reflected.c:
+        safe_target = validate_identifier(target_col, "target_column")
+        t_col = reflected.c[safe_target]
+        where_clause = and_(
+            where_clause,
+            or_(t_col.is_(None), func.trim(cast(t_col, String)) == ""),
+        )
+
+    stmt = (
+        update(reflected)
+        .where(where_clause)
+        .values(
+            {
+                reflected.c["predicted_termination"]: bindparam("b_pred"),
+                reflected.c["termination_probability"]: bindparam("b_prob"),
+                reflected.c["model_version"]: bindparam("b_ver"),
+                reflected.c["inference_run_ts"]: bindparam("b_run"),
+                reflected.c["predicted_at"]: bindparam("b_ts"),
+            }
+        )
+    )
+    with engine.begin() as conn:
+        conn.execute(stmt, payload_rows)
+    return len(payload_rows)
+
+
 def _prediction_columns() -> list[Column]:
     return [
         Column("db_profile", String(128), nullable=True),
@@ -288,16 +401,19 @@ def inspect_source_data_split(
     engine: Engine,
     profile_cfg: dict[str, Any],
     target_label: str = "database",
+    inference_table_override: str | None = None,
 ) -> dict[str, Any]:
-    """Validate source tables exist and inspect how historical training vs. new prediction rows route."""
+    """Validate source tables, auto-discover monthly unlabeled vs. historical tables, and route splits."""
     tables_cfg = profile_cfg["tables"]
     raw_table = validate_identifier(tables_cfg["raw_table"], "raw_table")
-    inf_table_raw = tables_cfg.get("inference_table")
-    inference_table = (
-        validate_identifier(str(inf_table_raw).strip(), "inference_table")
-        if inf_table_raw and str(inf_table_raw).strip()
-        else None
+    predictions_table = validate_identifier(tables_cfg["predictions_table"], "predictions_table")
+    override_inf = (inference_table_override or "").strip()
+    config_inf = str(tables_cfg.get("inference_table") or "").strip()
+    explicit_inf_raw = override_inf or config_inf
+    explicit_inf_table = (
+        validate_identifier(explicit_inf_raw, "inference_table") if explicit_inf_raw else None
     )
+    auto_discover = bool(tables_cfg.get("auto_discover_inference", True))
 
     schema = None if engine.dialect.name == "sqlite" else profile_cfg.get("schema")
     inspector = inspect(engine)
@@ -318,45 +434,147 @@ def inspect_source_data_split(
             f"Populate '{raw_table}' before running the pipeline."
         )
 
-    inference_table_rows = 0
-    if inference_table:
-        if not inspector.has_table(inference_table, schema=schema):
-            raise SourceTableError(
-                f"Configured inference table '{inference_table}' in {target_label} is missing. "
-                f"Populate '{inference_table}' or set tables.inference_table to null in config.yaml."
-            )
-        sa_inf = build_sa_table(inference_table, schema=schema)
-        with engine.connect() as conn:
-            inference_table_rows = int(
-                conn.execute(select(func.count()).select_from(sa_inf)).scalar_one()
-            )
-
     target_col = (profile_cfg.get("preprocessing") or {}).get("target_column")
-    raw_cols = {c["name"] for c in inspector.get_columns(raw_table, schema=schema)}
-    if target_col and target_col in raw_cols:
-        with engine.connect() as conn:
-            labeled_rows = int(
-                conn.execute(
-                    select(func.count())
-                    .select_from(sa_raw)
-                    .where(target_present_expr(target_col))
-                ).scalar_one()
-            )
-        unlabeled_raw_rows = raw_rows - labeled_rows
-    else:
-        labeled_rows = raw_rows
-        unlabeled_raw_rows = 0
+    required_discovery_cols = _required_discovery_columns(profile_cfg)
+    ignored_tables = _ignored_discovery_tables(profile_cfg)
 
-    if inference_table and inference_table_rows > 0:
+    def _inspect_table_counts(tbl_name: str) -> dict[str, Any]:
+        sa_tbl = build_sa_table(tbl_name, schema=schema)
+        cols = {c["name"] for c in inspector.get_columns(tbl_name, schema=schema)}
+        with engine.connect() as conn:
+            total = int(conn.execute(select(func.count()).select_from(sa_tbl)).scalar_one())
+            if total == 0:
+                return {
+                    "table": tbl_name,
+                    "cols": cols,
+                    "total_rows": 0,
+                    "labeled_rows": 0,
+                    "unlabeled_rows": 0,
+                    "unpredicted_rows": 0,
+                }
+            if target_col and target_col in cols:
+                labeled = int(
+                    conn.execute(
+                        select(func.count())
+                        .select_from(sa_tbl)
+                        .where(target_present_expr(target_col))
+                    ).scalar_one()
+                )
+            else:
+                labeled = 0 if (tbl_name != raw_table and target_col) else total
+            unlabeled = total - labeled
+
+            if "predicted_termination" in cols:
+                pred_col = column(quoted_name("predicted_termination", quote=True))
+                pred_missing = pred_col.is_(None)
+                if target_col and target_col in cols and labeled > 0:
+                    unpredicted = int(
+                        conn.execute(
+                            select(func.count())
+                            .select_from(sa_tbl)
+                            .where(and_(target_missing_expr(target_col), pred_missing))
+                        ).scalar_one()
+                    )
+                else:
+                    unpredicted = int(
+                        conn.execute(
+                            select(func.count()).select_from(sa_tbl).where(pred_missing)
+                        ).scalar_one()
+                    )
+            else:
+                unpredicted = unlabeled
+        return {
+            "table": tbl_name,
+            "cols": cols,
+            "total_rows": total,
+            "labeled_rows": labeled,
+            "unlabeled_rows": unlabeled,
+            "unpredicted_rows": unpredicted,
+        }
+
+    raw_stats = _inspect_table_counts(raw_table)
+    historical_tables: list[str] = [raw_table] if raw_stats["labeled_rows"] > 0 else []
+    unlabeled_candidates: list[dict[str, Any]] = []
+
+    if required_discovery_cols:
+        all_tables = sorted(inspector.get_table_names(schema=schema))
+        for tbl in all_tables:
+            if tbl == raw_table or tbl in ignored_tables:
+                continue
+            try:
+                validate_identifier(tbl, "table")
+            except ValueError:
+                continue
+            cols = {c["name"] for c in inspector.get_columns(tbl, schema=schema)}
+            if not required_discovery_cols.issubset(cols):
+                continue
+            if explicit_inf_table and tbl == explicit_inf_table:
+                continue
+            stats = _inspect_table_counts(tbl)
+            if stats["total_rows"] <= 0:
+                continue
+            if stats["labeled_rows"] > 0:
+                historical_tables.append(tbl)
+            if stats["unlabeled_rows"] > 0:
+                unlabeled_candidates.append(stats)
+
+    selected_inference_table: str | None = None
+    inference_table_rows = 0
+
+    if explicit_inf_table:
+        if not inspector.has_table(explicit_inf_table, schema=schema):
+            raise SourceTableError(
+                f"Configured inference table '{explicit_inf_table}' in {target_label} is missing. "
+                f"Populate '{explicit_inf_table}' or leave inference_table blank in config/params."
+            )
+        inf_stats = _inspect_table_counts(explicit_inf_table)
+        inference_table_rows = inf_stats["total_rows"]
+        if override_inf and inference_table_rows <= 0:
+            raise SourceTableError(
+                f"Selected inference table '{explicit_inf_table}' in {target_label} is empty (0 rows)."
+            )
+        if inference_table_rows > 0:
+            selected_inference_table = explicit_inf_table
+    elif auto_discover and unlabeled_candidates:
+        pending = [c for c in unlabeled_candidates if c["unpredicted_rows"] > 0]
+        if len(pending) == 1:
+            selected_inference_table = pending[0]["table"]
+            inference_table_rows = pending[0]["total_rows"]
+        elif len(pending) > 1:
+            names = ", ".join(c["table"] for c in pending)
+            raise SourceTableError(
+                f"Multiple unpredicted monthly tables found in {target_label}: [{names}]. "
+                "Specify the `inference_table` parameter when triggering the DAG."
+            )
+        elif len(unlabeled_candidates) == 1:
+            selected_inference_table = unlabeled_candidates[0]["table"]
+            inference_table_rows = unlabeled_candidates[0]["total_rows"]
+        else:
+            names = ", ".join(c["table"] for c in unlabeled_candidates)
+            raise SourceTableError(
+                f"Multiple unlabeled tables found in {target_label} ({names}) and all already have "
+                "predictions. Specify `inference_table` explicitly to re-score a specific month."
+            )
+
+    labeled_rows = raw_stats["labeled_rows"]
+    unlabeled_raw_rows = raw_stats["unlabeled_rows"]
+
+    if selected_inference_table and inference_table_rows > 0:
         prediction_source = "inference_table"
+        prediction_target_table = selected_inference_table
     elif unlabeled_raw_rows > 0:
         prediction_source = "null_target"
+        prediction_target_table = raw_table
     else:
-        prediction_source = "historical_fallback"
+        prediction_source = "split_80_20"
+        prediction_target_table = predictions_table
 
     return {
         "raw_table": raw_table,
-        "inference_table": inference_table,
+        "inference_table": selected_inference_table,
+        "historical_tables": historical_tables,
+        "discovered_unlabeled_tables": [c["table"] for c in unlabeled_candidates],
+        "prediction_target_table": prediction_target_table,
         "raw_rows": raw_rows,
         "labeled_training_rows": labeled_rows,
         "unlabeled_raw_rows": unlabeled_raw_rows,
@@ -368,6 +586,7 @@ def inspect_source_data_split(
 def bootstrap_and_preflight(
     config_path: str | Path = "/opt/airflow/config/config.yaml",
     db_profile: str | None = None,
+    inference_table: str | None = None,
 ) -> dict[str, Any]:
     """Verify DB connectivity, validate populated source tables (no synthetic seeding), and ensure output tables exist."""
     _, active_profile, profile_cfg = load_config(config_path, db_profile=db_profile)
@@ -385,7 +604,12 @@ def bootstrap_and_preflight(
                 ) from exc
             raise
 
-        split_info = inspect_source_data_split(engine, profile_cfg, target_label=target_label)
+        split_info = inspect_source_data_split(
+            engine,
+            profile_cfg,
+            target_label=target_label,
+            inference_table_override=inference_table,
+        )
         ensure_output_tables(engine, profile_cfg)
 
         return {

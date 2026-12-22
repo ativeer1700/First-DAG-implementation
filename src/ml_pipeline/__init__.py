@@ -8,6 +8,7 @@ __all__ = [
     "drift",
     "features",
     "inference",
+    "mlflow_tracking",
     "retention",
     "train",
 ]

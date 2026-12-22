@@ -23,6 +23,7 @@ from ml_pipeline.db import SourceTableError, bootstrap_and_preflight  # noqa: E4
 SAFE_RUN_ID = "{{ run_id | replace(':', '_') | replace('+', '_') | replace('.', '_') }}"
 CONFIG_PATH_EXPR = "{{ params.config_path }}"
 DB_PROFILE_EXPR = "{{ params.db_profile or '' }}"
+INFERENCE_TABLE_EXPR = "{{ params.inference_table or '' }}"
 
 DEFAULT_ARGS = {
     "owner": "mlops",
@@ -49,6 +50,7 @@ DEFAULT_ARGS = {
     params={
         "config_path": Param("/opt/airflow/config/config.yaml", type="string"),
         "db_profile": Param("", type="string"),
+        "inference_table": Param("", type="string"),
     },
     tags=["mlops", "features", "stage-1"],
 )
@@ -59,8 +61,13 @@ def features_dag() -> None:
         params = ctx.get("params") or {}
         config_path = str(params.get("config_path") or "/opt/airflow/config/config.yaml")
         db_profile = str(params.get("db_profile") or "").strip() or None
+        inference_table = str(params.get("inference_table") or "").strip() or None
         try:
-            summary = bootstrap_and_preflight(config_path=config_path, db_profile=db_profile)
+            summary = bootstrap_and_preflight(
+                config_path=config_path,
+                db_profile=db_profile,
+                inference_table=inference_table,
+            )
         except SourceTableError as exc:
             raise AirflowFailException(str(exc)) from exc
         print(f"Preflight summary: {json.dumps(summary, indent=2)}")
@@ -75,6 +82,7 @@ def features_dag() -> None:
             "config_path": CONFIG_PATH_EXPR,
             "run_ts": SAFE_RUN_ID,
             "db_profile": DB_PROFILE_EXPR,
+            "inference_table": INFERENCE_TABLE_EXPR,
         },
     )
 
