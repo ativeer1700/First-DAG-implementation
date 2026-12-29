@@ -1087,6 +1087,21 @@ class PipelineTests(unittest.TestCase):
             self.assertIn("pickle_model/approved_model.pkl", pickle_arts)
             cc_arts = [a.path for a in client.list_artifacts(train_run.info.run_id, "champion_challenger")]
             self.assertIn("champion_challenger/champion_vs_challenger_comparison.csv", cc_arts)
+            fi_arts = [a.path for a in client.list_artifacts(train_run.info.run_id, "feature_importance")]
+            self.assertIn("feature_importance/feature_importance.json", fi_arts)
+            fi_dl = client.download_artifacts(
+                train_run.info.run_id, "feature_importance/feature_importance.json", tmp
+            )
+            fi_data = json.loads(Path(fi_dl).read_text(encoding="utf-8"))
+            self.assertTrue(fi_data.get("grouped_by_feature"))
+            self.assertTrue(fi_data.get("encoded_features"))
+            self.assertAlmostEqual(sum(fi_data["grouped_by_feature"].values()), 1.0, places=3)
+            self.assertAlmostEqual(sum(fi_data["encoded_features"].values()), 1.0, places=3)
+
+            inf_run = run_names["03_inference__mlf_1"]
+            inf_arts = [a.path for a in client.list_artifacts(inf_run.info.run_id, "predictions")]
+            self.assertIn("predictions/inference_summary.json", inf_arts)
+            self.assertIn("predictions/staged_predictions.parquet", inf_arts)
 
             drift_run = run_names["04_drift_monitoring__mlf_1"]
             drift_arts = [a.path for a in client.list_artifacts(drift_run.info.run_id, "drift_logs")]

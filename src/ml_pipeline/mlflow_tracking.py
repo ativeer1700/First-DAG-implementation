@@ -7,6 +7,7 @@ import json
 import os
 import pickle
 import re
+import shutil
 import tempfile
 import urllib.error
 import urllib.request
@@ -261,6 +262,59 @@ def log_features_run(
     }
 
 
+def _build_rf_feature_importance(
+    pipeline: Any,
+    numeric_features: list[str] | None = None,
+    categorical_features: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """Extract RandomForest Gini importances mapped to both encoded and original feature names."""
+    if hasattr(pipeline, "named_steps"):
+        classifier = pipeline.named_steps.get("classifier")
+        preprocessor = pipeline.named_steps.get("preprocessor")
+    else:
+        classifier = pipeline
+        preprocessor = None
+
+    importances = getattr(classifier, "feature_importances_", None)
+    if importances is None:
+        return None
+    values = [float(v) for v in importances]
+
+    if preprocessor is not None and hasattr(preprocessor, "get_feature_names_out"):
+        raw_names = [str(n) for n in preprocessor.get_feature_names_out()]
+    elif hasattr(classifier, "feature_names_in_"):
+        raw_names = [str(n) for n in classifier.feature_names_in_]
+    else:
+        raw_names = [f"feature_{i}" for i in range(len(values))]
+
+    if len(raw_names) != len(values):
+        raw_names = [f"feature_{i}" for i in range(len(values))]
+
+    encoded_pairs = sorted(zip(raw_names, values), key=lambda kv: kv[1], reverse=True)
+    encoded_features = {name: round(val, 6) for name, val in encoded_pairs}
+
+    num_set = set(numeric_features or [])
+    cat_sorted = sorted(categorical_features or [], key=len, reverse=True)
+    grouped_totals: dict[str, float] = {}
+    for raw_name, val in zip(raw_names, values):
+        prefix, rest = raw_name.split("__", 1) if "__" in raw_name else ("", raw_name)
+        if prefix == "num" or rest in num_set:
+            orig = rest
+        else:
+            orig = next((c for c in cat_sorted if rest == c or rest.startswith(f"{c}_")), rest)
+        grouped_totals[orig] = grouped_totals.get(orig, 0.0) + val
+
+    grouped_pairs = sorted(grouped_totals.items(), key=lambda kv: kv[1], reverse=True)
+    grouped_by_feature = {name: round(val, 6) for name, val in grouped_pairs}
+
+    return {
+        "model_type": type(classifier).__name__,
+        "importance_type": "gini_mean_decrease_impurity",
+        "grouped_by_feature": grouped_by_feature,
+        "encoded_features": encoded_features,
+    }
+
+
 def log_and_register_training_run(
     cfg: dict[str, Any],
     profile_name: str,
@@ -387,6 +441,27 @@ def log_and_register_training_run(
             mlflow.log_artifact(str(version_ref_features_file), artifact_path="reference_baseline")
             mlflow.log_artifact(str(version_ref_predictions_file), artifact_path="reference_baseline")
             mlflow.log_artifact(str(version_metadata_file), artifact_path="reference_baseline")
+
+            prep_cfg = (
+                ((cfg.get("database") or {}).get("profiles") or {})
+                .get(profile_name, {})
+                .get("preprocessing")
+                or {}
+            )
+            fi_payload = _build_rf_feature_importance(
+                pipeline,
+                numeric_features=list(prep_cfg.get("numeric_features") or []),
+                categorical_features=list(prep_cfg.get("categorical_features") or []),
+            )
+            if fi_payload is not None:
+                with tempfile.TemporaryDirectory() as fi_tmp:
+                    fi_dir = Path(fi_tmp) / "feature_importance"
+                    fi_dir.mkdir(parents=True, exist_ok=True)
+                    (fi_dir / "feature_importance.json").write_text(
+                        json.dumps(fi_payload, indent=2),
+                        encoding="utf-8",
+                    )
+                    mlflow.log_artifacts(str(fi_dir), artifact_path="feature_importance")
 
             run_id = str(run.info.run_id)
             mv = mlflow.register_model(model_uri=model_info.model_uri, name=reg_name)
@@ -633,6 +708,17 @@ def log_inference_run(
                     "predicted_positive_count": float(pred_counts.get("1", 0)),
                 }
             )
+            with tempfile.TemporaryDirectory() as pred_tmp:
+                pred_dir = Path(pred_tmp) / "predictions"
+                pred_dir.mkdir(parents=True, exist_ok=True)
+                (pred_dir / "inference_summary.json").write_text(
+                    json.dumps(summary, indent=2, default=str),
+                    encoding="utf-8",
+                )
+                staged_file = Path(str(summary.get("staged_predictions_file") or ""))
+                if staged_file.is_file():
+                    shutil.copy2(staged_file, pred_dir / "staged_predictions.parquet")
+                mlflow.log_artifacts(str(pred_dir), artifact_path="predictions")
             run_id = str(run.info.run_id)
 
     return {"mlflow_run_id": run_id, "mlflow_parent_run_id": parent_run_id}
