@@ -163,3 +163,18 @@ paths:
 
 retention:
   max_runs_to_keep: 20
+
+git_notebooks:
+  enabled: true
+  repo_url: "https://github.com/ativeer1700/First-DAG-implementation.git"
+  ref: "git-notebook-testing"
+  subdir: "notebooks"
+  git_conn_id: ""
+  fallback_to_local: true
+  inject_mlflow_preamble: true
+  enable_mlflow_autolog: true
+  watch_dirs:
+    - "/opt/airflow/data/runs"
+    - "/opt/airflow/data/models"
+    - "/opt/airflow/outputs"
+  notebook_map: {}

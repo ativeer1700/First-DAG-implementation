@@ -438,9 +438,13 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(meta["model_version"], "champ_1")
 
     def test_all_four_airflow_dags_parse_without_errors(self) -> None:
+        import inspect
         from airflow.models import DagBag
 
-        dag_bag = DagBag(dag_folder=str(PROJECT_ROOT / "dags"), include_examples=False)
+        kwargs = {"dag_folder": str(PROJECT_ROOT / "dags")}
+        if "include_examples" in inspect.signature(DagBag.__init__).parameters:
+            kwargs["include_examples"] = False
+        dag_bag = DagBag(**kwargs)
         self.assertEqual(dag_bag.import_errors, {}, f"DAG import errors: {dag_bag.import_errors}")
         expected = {
             "00_full_pipeline_dag",
@@ -486,7 +490,12 @@ class PipelineTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            dag_bag = DagBag(dag_folder=str(PROJECT_ROOT / "dags"), include_examples=False)
+            import inspect
+
+            kwargs = {"dag_folder": str(PROJECT_ROOT / "dags")}
+            if "include_examples" in inspect.signature(DagBag.__init__).parameters:
+                kwargs["include_examples"] = False
+            dag_bag = DagBag(**kwargs)
             fake_ctx = {"params": {"config_path": str(cfg_file), "db_profile": ""}}
 
             for dag_id in ("00_full_pipeline_dag", "01_features_dag"):
